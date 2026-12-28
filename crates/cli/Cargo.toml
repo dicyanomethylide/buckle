@@ -1,0 +1,20 @@
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "buckle"
+path = "src/main.rs"
+
+[dependencies]
+apps.workspace = true
+clap.workspace = true
+denials.workspace = true
+manager.workspace = true
+policy.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

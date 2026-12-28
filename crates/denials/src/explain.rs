@@ -1,0 +1,224 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use policy::{Access, DATA_FOLDERS, Network, Policy, Setting};
+
+use crate::Denial;
+
+/// A change to a policy that would allow a denied action.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Change {
+    /// A setting and its new value, as accepted by `buckle set`.
+    Set(Setting, &'static str),
+    /// A new level for a custom path.
+    Path(PathBuf, Access),
+}
+
+impl Denial {
+    fn is_file(&self) -> bool {
+        self.operation.starts_with("file-") && self.target.starts_with('/')
+    }
+
+    fn writes(&self) -> bool {
+        self.operation.starts_with("file-write")
+    }
+}
+
+/// A plain description, such as "read /Users/me/Documents/a.txt".
+impl fmt::Display for Denial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let action = match self.operation.as_str() {
+            "file-read-metadata" => "look up",
+            "file-write-create" => "create",
+            "file-write-unlink" => "delete or move",
+            "file-ioctl" => "type into a terminal",
+            "file-mount" => "mount a disk at",
+            "network-outbound" => "connect to",
+            "network-bind" | "network-inbound" => "accept connections at",
+            "lsopen" => "open another app",
+            "appleevent-send" => "control another app",
+            "job-creation" => "create a background job",
+            "user-preference-write" => "change the preferences of",
+            "mach-lookup" => "use the service",
+            "signal" => "stop or signal another process",
+            // The full name is `forbidden-link-priv<file-write*>`, followed by both paths.
+            op if op.starts_with("forbidden-link") => "hard-link",
+            op if op.starts_with("file-read") => "read",
+            op if op.starts_with("file-write") => "change",
+            op => op,
+        };
+        f.write_str(action)?;
+        match self.target.as_str() {
+            "" => Ok(()),
+            target if self.operation == "network-outbound" => {
+                // Seatbelt doesn't log addresses, only the port.
+                match target.strip_prefix("remote:*:") {
+                    Some(port) => write!(f, " the network on port {port}"),
+                    None if target.ends_with("/mDNSResponder") => write!(f, " the DNS service"),
+                    None => write!(f, " {target}"),
+                }
+            }
+            _ if self.operation == "file-ioctl" => Ok(()),
+            target => write!(f, " {target}"),
+        }
+    }
+}
+
+impl Change {
+    pub fn apply(&self, policy: &mut Policy) {
+        match self {
+            Change::Set(setting, value) => {
+                policy.set(setting.name(), value).expect("suggestions are valid settings");
+            }
+            Change::Path(path, access) => {
+                policy.set_path(path, Some(*access));
+            }
+        }
+    }
+}
+
+/// The smallest change that would allow this. `None` if no setting can, or if `policy` already does.
+pub fn suggestion(denial: &Denial, policy: &Policy) -> Option<Change> {
+    let level = if denial.writes() { Access::ReadWrite } else { Access::ReadOnly };
+    let setting = denial.setting;
+    let mut policy = policy.clone();
+    let value = match setting {
+        Setting::Always => return None,
+        Setting::CustomPath => return custom_path(denial, &policy, level),
+        Setting::OtherAppData => {
+            if let Some(folder) = data_folder(&denial.target) {
+                let mut rules = policy.files.custom.iter();
+                let allowed = policy.sensitive.other_app_data
+                    || rules.any(|rule| rule.path == folder && rule.access >= level);
+                return (!allowed).then_some(Change::Path(folder, level));
+            }
+            (!policy.sensitive.other_app_data).then_some("allow")
+        }
+        // The log doesn't say whether the address was on this Mac.
+        Setting::Network => (policy.permissions.network != Network::Full).then_some("full"),
+        _ => match policy.access_mut(setting) {
+            Some(access) => (*access < level).then(|| level.name()),
+            None => (!*policy.switch_mut(setting)?).then_some("allow"),
+        },
+    };
+    value.map(|value| Change::Set(setting, value))
+}
+
+/// The folder of one app that `target` is in, such as `~/Library/Caches/Name`.
+fn data_folder(target: &str) -> Option<PathBuf> {
+    let (start, name) = DATA_FOLDERS.iter().find_map(|folder| {
+        let start = target.find(&format!("/{folder}/"))? + folder.len() + 2;
+        Some((start, target[start..].split('/').next()?))
+    })?;
+    // The name comes from the app and would end up in a command to copy.
+    let plain = !name.is_empty() && !name.contains(char::is_control);
+    plain.then(|| PathBuf::from(&target[..start + name.len()]))
+}
+
+/// Loosens the custom rule that caused the denial: the innermost one around the target.
+fn custom_path(denial: &Denial, policy: &Policy, level: Access) -> Option<Change> {
+    if !denial.is_file() {
+        return None;
+    }
+    let target = Path::new(&denial.target);
+    let rules = policy.files.custom.iter().filter_map(|rule| {
+        let real = policy::resolve(&rule.path).ok()?;
+        // Moving a parent of the folder is denied too, by the same rule.
+        (target.starts_with(&real) || real.starts_with(target)).then_some((real, rule))
+    });
+    let (_, rule) = rules.max_by_key(|(real, _)| real.components().count())?;
+    (rule.access < level).then(|| Change::Path(rule.path.clone(), level))
+}
+
+/// Entries that share an effect, a setting and a remedy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    /// `false` in learning mode, where nothing was stopped.
+    pub blocked: bool,
+    pub setting: Setting,
+    pub change: Option<Change>,
+    /// What was tried and how often, most frequent first.
+    pub actions: Vec<(String, u32)>,
+}
+
+/// Groups entries for display. Real blocks come before those from learning mode.
+pub fn group(denials: &[Denial], policy: &Policy) -> Vec<Group> {
+    let mut groups: BTreeMap<_, BTreeMap<String, u32>> = BTreeMap::new();
+    for denial in denials {
+        let key = (!denial.blocked, denial.setting, suggestion(denial, policy));
+        // Names come from the app, so control characters must not reach the screen.
+        let action = denial.to_string().escape_debug().to_string();
+        *groups.entry(key).or_default().entry(action).or_default() += denial.count;
+    }
+    let groups = groups.into_iter().map(|((learned, setting, change), actions)| {
+        let mut actions: Vec<_> = actions.into_iter().collect();
+        actions.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+        Group { blocked: !learned, setting, change, actions }
+    });
+    groups.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use policy::AppRef;
+
+    fn denial(setting: Setting, operation: &str) -> Denial {
+        Denial {
+            time: "2026-12-28 07:53:11".into(),
+            process: "app".into(),
+            setting,
+            operation: operation.into(),
+            target: "/x/file".into(),
+            blocked: true,
+            count: 1,
+        }
+    }
+
+    #[test]
+    fn other_apps_data_is_suggested_folder_by_folder() {
+        let app = AppRef { bundle_id: None, path: "/x/app".into() };
+        let mut policy = Policy::new(app);
+        let mut read = denial(Setting::OtherAppData, "file-read-data");
+        read.target = "/Users/x/Library/Application Support/Other App/deep/file".into();
+        let folder = PathBuf::from("/Users/x/Library/Application Support/Other App");
+        let change = suggestion(&read, &policy).unwrap();
+        assert_eq!(change, Change::Path(folder.clone(), Access::ReadOnly));
+        change.apply(&mut policy);
+        assert_eq!(suggestion(&read, &policy), None);
+        read.operation = "file-write-data".into();
+        assert_eq!(suggestion(&read, &policy), Some(Change::Path(folder, Access::ReadWrite)));
+        // Listing the whole folder can't be allowed for one app.
+        read.target = "/Users/x/Library/Application Support".into();
+        let all = Change::Set(Setting::OtherAppData, "allow");
+        assert_eq!(suggestion(&read, &policy), Some(all));
+    }
+
+    #[test]
+    fn suggestions_never_tighten_and_stop_once_applied() {
+        let app = AppRef { bundle_id: None, path: "/x/app".into() };
+        for setting in Setting::ALL {
+            for operation in ["file-read-data", "file-write-data"] {
+                let mut policy = Policy::new(app.clone());
+                if policy.access_mut(setting).is_some() {
+                    // An old entry must not turn a since loosened folder read-only.
+                    assert_eq!(suggestion(&denial(setting, operation), &policy), None);
+                    let access = policy.access_mut(setting).unwrap();
+                    *access = Access::None;
+                }
+                if let Some(allowed) = policy.switch_mut(setting) {
+                    *allowed = false;
+                }
+                policy.permissions.network = Network::Off;
+                policy.set_path(Path::new("/x"), Some(Access::None));
+                let suggested = suggestion(&denial(setting, operation), &policy);
+                assert_eq!(suggested.is_none(), setting == Setting::Always, "{setting:?}");
+                if let Some(change) = suggested {
+                    change.apply(&mut policy);
+                    assert_eq!(suggestion(&denial(setting, operation), &policy), None);
+                }
+            }
+        }
+    }
+}
