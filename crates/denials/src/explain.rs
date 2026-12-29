@@ -39,8 +39,11 @@ impl fmt::Display for Denial {
             "lsopen" => "open another app",
             "appleevent-send" => "control another app",
             "job-creation" => "create a background job",
-            "user-preference-write" => "change the preferences of",
+            "user-preference-read" => "read the settings of",
+            "user-preference-write" => "change the settings of",
             "mach-lookup" => "use the service",
+            "iokit-get-properties" => "read the hardware detail",
+            "syscall-unix" => "ask for the hardware UUID, system call",
             "signal" => "stop or signal another process",
             // The full name is `forbidden-link-priv<file-write*>`, followed by both paths.
             op if op.starts_with("forbidden-link") => "hard-link",
@@ -80,14 +83,15 @@ impl Change {
 
 /// The smallest change that would allow this. `None` if no setting can, or if `policy` already does.
 pub fn suggestion(denial: &Denial, policy: &Policy) -> Option<Change> {
-    let level = if denial.writes() { Access::ReadWrite } else { Access::ReadOnly };
+    let writes = denial.writes() || denial.operation == "user-preference-write";
+    let level = if writes { Access::ReadWrite } else { Access::ReadOnly };
     let setting = denial.setting;
     let mut policy = policy.clone();
     let value = match setting {
         Setting::Always => return None,
         Setting::CustomPath => return custom_path(denial, &policy, level),
         Setting::OtherAppData => {
-            if let Some(folder) = data_folder(&denial.target) {
+            if let Some(folder) = settings_file(denial).or_else(|| data_folder(&denial.target)) {
                 let mut rules = policy.files.custom.iter();
                 let allowed = policy.sensitive.other_app_data
                     || rules.any(|rule| rule.path == folder && rule.access >= level);
@@ -103,6 +107,25 @@ pub fn suggestion(denial: &Denial, policy: &Policy) -> Option<Change> {
         },
     };
     value.map(|value| Change::Set(setting, value))
+}
+
+/// The file with the settings of one app, whether the app opened it or asked macOS for its contents.
+fn settings_file(denial: &Denial) -> Option<PathBuf> {
+    const FOLDER: &str = "/Library/Preferences/";
+    let target = &denial.target;
+    let path = if denial.operation.starts_with("user-preference-") {
+        let plain = !target.is_empty() && !target.contains(|c: char| c == '/' || c.is_control());
+        let home = std::env::home_dir().filter(|_| plain)?;
+        home.join(&FOLDER[1..]).join(format!("{target}.plist"))
+    } else {
+        let name = &target[target.find(FOLDER)? + FOLDER.len()..];
+        let name = name.strip_prefix("ByHost/").unwrap_or(name);
+        if !name.ends_with(".plist") || name.contains(|c: char| c == '/' || c.is_control()) {
+            return None;
+        }
+        PathBuf::from(target)
+    };
+    Some(path)
 }
 
 /// The folder of one app that `target` is in, such as `~/Library/Caches/Name`.
@@ -189,7 +212,18 @@ mod tests {
         assert_eq!(suggestion(&read, &policy), None);
         read.operation = "file-write-data".into();
         assert_eq!(suggestion(&read, &policy), Some(Change::Path(folder, Access::ReadWrite)));
+        read.operation = "file-read-data".into();
+        read.target = "/Users/x/Library/Preferences/com.example.plist".into();
+        let file = Change::Path(PathBuf::from(&read.target), Access::ReadOnly);
+        assert_eq!(suggestion(&read, &policy), Some(file));
+        read.operation = "user-preference-write".into();
+        read.target = "com.example".into();
+        let Some(Change::Path(file, Access::ReadWrite)) = suggestion(&read, &policy) else {
+            panic!("only the settings of that app");
+        };
+        assert!(file.ends_with("Library/Preferences/com.example.plist"));
         // Listing the whole folder can't be allowed for one app.
+        read.operation = "file-read-data".into();
         read.target = "/Users/x/Library/Application Support".into();
         let all = Change::Set(Setting::OtherAppData, "allow");
         assert_eq!(suggestion(&read, &policy), Some(all));

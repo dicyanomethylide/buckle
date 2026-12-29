@@ -29,7 +29,7 @@ allowed until you change them.
 
 The levels are `none`, `read-only` and `read-write`. The innermost folder decides, so you can block your home
 folder and still allow one folder inside it. A file or folder you add yourself wins over the settings for the same
-folder. "Home folder" leaves out `~/Library`; see "Other apps' data" below.
+folder. "Home folder" leaves out `~/Library`; see "Data and settings" below.
 
 ### Private data
 
@@ -38,20 +38,29 @@ folder. "Home folder" leaves out `~/Library`; see "Other apps' data" below.
 | SSH keys, including the SSH agent | `ssh` | `block` |
 | GnuPG keys | `gnupg` | `block` |
 | Keychain files | `keychains` | `block` |
-| Browser data | `browser-profiles` | `block` |
-| Other apps' data | `other-app-data` | `block` |
+| Clipboard | `clipboard` | `allow` |
+| Identify this Mac | `identify-mac` | `allow` |
 
 Blocking keychain files doesn't stop an app from asking macOS for keychain items.
 
-**Browser data** covers Safari, Chrome, Firefox, Arc, Brave, Edge, Vivaldi, Opera, Chromium and Zen:
+**Clipboard** is all or nothing: blocked, the app can't copy, paste, or drag and drop, not even within itself.
 
-- It decides for these browsers whatever "Other apps' data" says. Blocked, they stay blocked even if other apps' data
-  is allowed. Allowed, they are open even if it is blocked.
-- It is all or nothing. To restrict a browser and keep its profile, you have to allow all ten, or add only that
-  browser's folder with **Add File or Folder…**.
-- Browsers that aren't listed follow "Other apps' data".
+**Identify this Mac** covers the serial number, the hardware UUID and the serial numbers of parts such as the battery.
+Blocked, licensed software may think it is on another Mac and ask to be activated again. An app can still recognise
+your Mac by other things: the computer's name, the disk's ID, the network address it uses, your accounts, or a file it
+saved earlier.
 
-### Other apps' data
+### Other apps
+
+| Setting | Command line | Default | What it covers |
+|---|---|---|---|
+| Data and settings | `other-app-data` | `block` | Reading and changing them |
+| Browser data | `browser-profiles` | `block` | Reading and changing the data of ten browsers |
+| Open apps and links | `open-other-apps` | `block` | What it opens runs without restrictions |
+| Control and quit | `control-other-apps` | `block` | Automation, which macOS also asks you about, and stopping other processes |
+| Change installed apps | `change-installed-apps` | `block` | Program folders such as `/Applications` |
+
+#### Data and settings
 
 Apps keep their data in `~/Library`, in `Application Support`, `Caches`, `Containers`, `Group Containers`,
 `HTTPStorages`, `Saved Application State` and `WebKit`. This setting blocks those folders, except for the app's own
@@ -69,19 +78,29 @@ access:
 Folders that are links aren't recognised, because an app could use one to reach something else. Add the real folder
 instead. Names can also match too much: an app gets the folders of anything it shares a name or maker with.
 
-The rest of `~/Library` stays readable, for example fonts, logs and other apps' preferences.
+Settings are the files in `~/Library/Preferences`. An app can read and change its own, and read Apple's, because many
+apps need those. If an app keeps its settings under another name, **Activity** offers to allow that one file.
 
-### System
+The rest of `~/Library` stays readable, for example fonts and logs. So do settings for all users, in `/Library`.
+
+#### Browser data
+
+**Browser data** covers Safari, Chrome, Firefox, Arc, Brave, Edge, Vivaldi, Opera, Chromium and Zen:
+
+- It decides for these browsers whatever "Data and settings" says. Blocked, they stay blocked even if other apps' data
+  is allowed. Allowed, they are open even if it is blocked.
+- It is all or nothing. To restrict a browser and keep its profile, you have to allow all ten, or add only that
+  browser's folder with **Add File or Folder…**.
+- Browsers that aren't listed follow "Data and settings".
+
+### This app
 
 | Setting | Command line | Default | What it covers |
 |---|---|---|---|
 | Network | `network` | `full` | `off`, `this-mac` or `full` |
-| Open other apps and links | `open-other-apps` | `block` | What it opens runs without restrictions |
-| Control other apps | `control-other-apps` | `allow` | Automation, which macOS also asks you about |
+| Change itself | `change-itself` | `block` | The app's own bundle, wherever it is stored. Some apps need it to update |
 | Background helpers | `background-helpers` | `block` | Helper services in the app, which run without restrictions |
 | Run at login | `run-at-login` | `block` | Login items and shell startup files |
-| Change itself | `change-itself` | `block` | The app's own bundle, wherever it is stored. Some apps need it to update |
-| Change other apps | `change-other-apps` | `block` | Program folders such as `/Applications`, other apps' preferences, and stopping other processes |
 | Leave the sandbox | `leave-sandbox` | `block` | `login`, `sudo`, other terminals and mounting disks |
 
 **Change itself** is a way around the rules: an app that changes its own code runs it without restrictions the next
@@ -170,7 +189,7 @@ settings, so they can weaken them, but they can't unlock buckle's own files. Blo
 | It can't update itself | Update it with a normal launch. Allowing **Change itself** is enough for some apps |
 | **Activity** shows it creating files inside its own app | If everything works, leave it blocked. Otherwise add that folder, or allow **Change itself** |
 | A terminal app reports that it can't start a shell | Allow **Leave the sandbox** |
-| The app has lost its settings or acts like a new install | Its own data wasn't recognised; see [Other apps' data](#other-apps-data) |
+| The app has lost its settings or acts like a new install | Its own data wasn't recognised; see [Data and settings](#data-and-settings) |
 | "… is now a link to somewhere else" | A folder you added was replaced by a link. Remove its rule and add it again if that was you |
 | A browser starts without your profile | Add its profile folder, or allow **Browser data** |
 | "Permission denied" or missing files | Look in **Activity** |

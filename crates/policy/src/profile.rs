@@ -99,11 +99,33 @@ const COMMAND_SOCKETS: &str = r##"(regex #"^/private/tmp/tmux-" #"/docker\.sock$
 const SSH_AGENT_SOCKET: &str =
     r##"(regex #"^/private/(tmp|var/run)/com\.apple\.launchd\.[^/]+/Listeners$")"##;
 
+const CLIPBOARD_SERVICES: &str = r#"(global-name "com.apple.pasteboard.1") (global-name "com.apple.coreservices.uauseractivitypasteboardclient.xpc")"#;
+
+/// Driver properties with permanent IDs, whatever device they belong to.
+const HARDWARE_IDS: &str = r##"(iokit-property-regex #"([Ss][Ee][Rr][Ii][Aa][Ll]|IOPlatformUUID|MACAddress|mac-address|unique-chip-id)")"##;
+const GETHOSTUUID: &str = "(syscall-number 142)";
+/// Folders with files named after the hardware UUID. Only listing them is blocked. The first ones are
+/// in the home folder.
+const FOLDERS_NAMING_THE_MAC: [&str; 6] = [
+    "Library/Application Support/CrashReporter",
+    "Library/Keychains",
+    "Library/Preferences/ByHost",
+    "/Library/Application Support/CrashReporter",
+    "/Library/Preferences",
+    "/Library/Preferences/ByHost",
+];
+
 const SETUID: &str = "(file-mode #o4000)";
 
 /// The files `cfprefsd` keeps preferences in, directly in the preferences folder or in `ByHost`. Many
 /// apps also have a folder of their own next to these, which stays writable. The disk ignores case.
 const PREFERENCE_FILES: &str = r##"(regex #"/Library/Preferences/([bB][yY][hH][oO][sS][tT]|([bB][yY][hH][oO][sS][tT]/)?[^/]+\.[pP][lL][iI][sS][tT][^/]*)$")"##;
+
+/// The same files without the `ByHost` folder itself, and those among them that belong to macOS.
+const SETTINGS_FILES: &str = r##"(regex #"/Library/Preferences/([bB][yY][hH][oO][sS][tT]/)?[^/]+\.[pP][lL][iI][sS][tT][^/]*$")"##;
+const APPLE_SETTINGS_FILES: &str = r##"(regex #"/Library/Preferences/([bB][yY][hH][oO][sS][tT]/)?(com\.apple\.|\.GlobalPreferences)[^/]*$")"##;
+const APPLE_SETTINGS: &str =
+    r#"(preference-domain-prefix "com.apple.") (preference-domain "kCFPreferencesAnyApplication")"#;
 
 /// Every operation behind `file-write*`.
 ///
@@ -146,9 +168,12 @@ impl Policy {
             out.line(&format!("(deny {operation} (literal {}))", quote(path)));
         }
 
-        self.write_file_rules(context, &mut out)?;
+        let rules = self.file_rules(context)?;
+        let preferences = resolve(&context.home.join("Library/Preferences"))?;
+        self.write_file_rules(context, &rules, &preferences, &mut out)?;
         self.write_network_rules(&mut out);
-        self.write_app_rules(context, &mut out);
+        self.write_app_rules(context, effective(&rules, &preferences), &mut out);
+        self.write_identity_rules(context, &mut out)?;
 
         out.section("Ways out of the sandbox");
         if self.permissions.leave_sandbox {
@@ -194,16 +219,20 @@ impl Policy {
         Ok(Profile { sbpl: out.sbpl, params: out.params })
     }
 
-    fn write_file_rules(&self, context: &Context, out: &mut Builder) -> Result<()> {
-        let rules = self.file_rules(context)?;
+    fn write_file_rules(
+        &self,
+        context: &Context,
+        rules: &FileRules,
+        preferences: &Path,
+        out: &mut Builder,
+    ) -> Result<()> {
         if rules.values().all(|&(access, _)| access == Access::ReadWrite) {
             return Ok(());
         }
         out.section("Files");
-        let preferences = resolve(&context.home.join("Library/Preferences"))?;
         // Path order puts every folder before its contents.
-        for (path, &(access, setting)) in &rules {
-            let outer = path.parent().map_or(Access::ReadWrite, |p| effective(&rules, p));
+        for (path, &(access, setting)) in rules {
+            let outer = path.parent().map_or(Access::ReadWrite, |p| effective(rules, p));
             if access == outer {
                 // Same effect as the outer folder, but the log should name the inner setting.
                 if access == Access::ReadWrite || setting == Setting::Home {
@@ -212,6 +241,10 @@ impl Policy {
             }
             let param = out.param(path.clone());
             let inside = format!("(subpath {param})");
+            if setting == Setting::OtherAppData && path == preferences {
+                self.write_settings_rules(path, &param, out);
+                continue;
+            }
             if access == Access::None {
                 out.block(setting, "file-read*", &inside);
             } else {
@@ -219,14 +252,6 @@ impl Policy {
             }
             if access == Access::ReadWrite {
                 out.allow("file-write*", &inside);
-            } else if setting == Setting::ChangeOtherApps && *path == preferences {
-                out.block(
-                    setting,
-                    "file-write*",
-                    &format!("(require-all {inside} {PREFERENCE_FILES})"),
-                );
-                let folder = format!("(literal {param}) {}", parents(&param));
-                out.block(setting, "file-write-unlink", &folder);
             } else {
                 out.block(setting, "file-write*", &inside);
                 // Otherwise renaming a parent moves the folder out from under its rule. `/` has none,
@@ -244,7 +269,26 @@ impl Policy {
                 self.reopen_own_data(context, path, &param, out);
             }
         }
-        self.keep_folders_in_place(context, &rules, out)
+        self.keep_folders_in_place(context, rules, out)
+    }
+
+    /// Protects the settings files in the preferences folder at `path`. An app changes its own through
+    /// macOS, not in the file.
+    fn write_settings_rules(&self, path: &Path, param: &str, out: &mut Builder) {
+        let setting = Setting::OtherAppData;
+        let inside = |files: &str| format!("(require-all (subpath {param}) {files})");
+        out.block(setting, "file-read*", &inside(SETTINGS_FILES));
+        let mut readable = vec![inside(APPLE_SETTINGS_FILES)];
+        if let Some(id) = self.app.bundle_id.as_ref().filter(|id| !id.contains('/')) {
+            for folder in [path.to_owned(), path.join("ByHost")] {
+                readable.push(format!("(prefix {})", out.param(folder.join(format!("{id}.")))));
+            }
+        }
+        out.allow("file-read*", &readable.join(" "));
+        out.block(setting, "file-write*", &inside(PREFERENCE_FILES));
+        // Otherwise renaming the folder or a parent moves the files out from under their rule.
+        let folders = format!("(literal {param}) {}", parents(param));
+        out.block(setting, "file-write-unlink", &folders);
     }
 
     /// Allows the app's own entries in the data folder at `path`.
@@ -338,11 +382,12 @@ impl Policy {
         let read_only = Access::ReadOnly.min(files.home);
         let permissions = &self.permissions;
         block(Setting::RunAtLogin, permissions.run_at_login, read_only, &LOGIN_FILES);
-        let change = permissions.change_other_apps;
-        block(Setting::ChangeOtherApps, change, read_only, &HOME_PROGRAM_FOLDERS);
+        let settings = &["Library/Preferences"];
+        block(Setting::OtherAppData, sensitive.other_app_data, Access::ReadOnly, settings);
+        let change = permissions.change_installed_apps;
+        block(Setting::ChangeInstalledApps, change, read_only, &HOME_PROGRAM_FOLDERS);
         // Absolute paths replace the home folder in `join`.
-        block(Setting::ChangeOtherApps, change, Access::ReadOnly, &PROGRAM_FOLDERS);
-        block(Setting::ChangeOtherApps, change, Access::ReadOnly, &["Library/Preferences"]);
+        block(Setting::ChangeInstalledApps, change, Access::ReadOnly, &PROGRAM_FOLDERS);
 
         let mut resolved = FileRules::new();
         for (path, access, setting) in rules {
@@ -372,6 +417,13 @@ impl Policy {
             *access = custom.access.min(*access);
         }
         resolved.extend(chosen.into_iter().map(|(p, access)| (p, (access, Setting::CustomPath))));
+        // Part of Library staying readable must not reopen a Library the user blocked.
+        let preferences = resolve(&home.join("Library/Preferences"))?;
+        let outer = preferences.parent().map_or(Access::ReadWrite, |p| effective(&resolved, p));
+        let ours = resolved.get(&preferences).is_some_and(|r| r.1 == Setting::OtherAppData);
+        if ours && outer == Access::None {
+            resolved.remove(&preferences);
+        }
         if sensitive.browser_profiles {
             for folder in DATA_FOLDERS {
                 let folder = resolve(&home.join(folder))?;
@@ -416,7 +468,27 @@ impl Policy {
         }
     }
 
-    fn write_app_rules(&self, context: &Context, out: &mut Builder) {
+    fn write_identity_rules(&self, context: &Context, out: &mut Builder) -> Result<()> {
+        if !self.sensitive.clipboard {
+            out.section("Clipboard");
+            out.block(Setting::Clipboard, "mach-lookup", CLIPBOARD_SERVICES);
+        }
+        if !self.sensitive.identify_mac {
+            out.section("Hardware IDs");
+            out.block(Setting::IdentifyMac, "iokit-get-properties", HARDWARE_IDS);
+            out.block(Setting::IdentifyMac, "syscall-unix", GETHOSTUUID);
+            let mut folders = Vec::new();
+            for folder in FOLDERS_NAMING_THE_MAC {
+                let folder = out.param(resolve(&context.home.join(folder))?);
+                folders.push(format!("(literal {folder})"));
+            }
+            out.block(Setting::IdentifyMac, "file-read-data", &folders.join(" "));
+        }
+        Ok(())
+    }
+
+    /// `preferences` is the access to the folder with every app's settings.
+    fn write_app_rules(&self, context: &Context, preferences: Access, out: &mut Builder) {
         let permissions = &self.permissions;
         out.section("Other apps and services");
         if !self.sensitive.ssh {
@@ -428,19 +500,25 @@ impl Policy {
         }
         if !permissions.control_other_apps {
             out.block(Setting::ControlOtherApps, "appleevent-send", "");
+            out.block(Setting::ControlOtherApps, "signal", "");
+            out.allow("signal", "(target same-sandbox)");
         }
         if !permissions.run_at_login {
             out.block(Setting::RunAtLogin, "job-creation", "");
         }
-        if !permissions.change_other_apps {
-            out.block(Setting::ChangeOtherApps, "signal", "");
-            out.allow("signal", "(target same-sandbox)");
-            // Works together with the file rule for the preferences folder: without either one,
-            // the change still goes through.
-            out.block(Setting::ChangeOtherApps, "user-preference-write", "");
-            if let Some(id) = &self.app.bundle_id {
-                let own = format!("(preference-domain {})", quote(id));
-                out.allow("user-preference-write", &own);
+        // These work together with the file rules for the preferences folder: macOS refuses only if both
+        // do, so a path the user allows there is enough.
+        let own =
+            self.app.bundle_id.as_ref().map(|id| format!("(preference-domain {})", quote(id)));
+        if !self.sensitive.other_app_data {
+            out.block(Setting::OtherAppData, "user-preference-read", "");
+            let own = own.as_deref().unwrap_or_default();
+            out.allow("user-preference-read", format!("{APPLE_SETTINGS} {own}").trim_end());
+        }
+        if preferences != Access::ReadWrite {
+            out.block(Setting::OtherAppData, "user-preference-write", "");
+            if let Some(own) = &own {
+                out.allow("user-preference-write", own);
             }
         }
         if !permissions.background_helpers {

@@ -10,15 +10,16 @@ were tried.
 - The app and its child processes can't use what you block, however they spell the path.
 - They can't move a blocked folder out of the way, or change buckle's own files.
 - They can't swap a folder they may use for a link to a blocked one.
-- They can't read other apps' data in the usual `~/Library` folders, unless buckle takes it for their own by name.
+- They can't read other apps' data or settings in the usual `~/Library` folders, unless buckle takes it for their own
+  by name.
 - They can't get around a block by opening another app, through helpers in their own bundle, by typing into
   your terminal, or by mounting a disk over a folder.
-- They can't change their own app, replace programs in the usual folders or change other apps' preferences.
+- They can't change their own app, replace programs in the usual folders or stop other apps.
 - Camera, microphone and similar permissions are the app's own, not those of your terminal.
 
 **No:**
 - Apps started from Finder, the Dock or Spotlight are unrestricted.
-- Much of `~/Library` stays readable, such as logs and other apps' preferences.
+- Much of `~/Library` stays readable, such as logs and Apple's settings.
 - Files hard-linked elsewhere before launch stay readable through the other link.
 - Blocking keychain files doesn't stop an app asking macOS for keychain items.
 - Whether Spotlight reveals names or contents of blocked files is unknown.

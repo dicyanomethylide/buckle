@@ -31,7 +31,8 @@ fn open_policy() -> Policy {
     policy.permissions.change_itself = true;
     policy.permissions.background_helpers = true;
     policy.permissions.run_at_login = true;
-    policy.permissions.change_other_apps = true;
+    policy.permissions.control_other_apps = true;
+    policy.permissions.change_installed_apps = true;
     policy.sensitive.ssh = true;
     policy.sensitive.gnupg = true;
     policy.sensitive.keychains = true;
@@ -163,6 +164,8 @@ fn restrictive_profile_is_exact() {
 (deny lsopen <open-other-apps>)
 (deny network-outbound <open-other-apps> (regex #"^/private/tmp/tmux-" #"/docker\.sock$" #"/\.screen/"))
 (deny appleevent-send <control-other-apps>)
+(deny signal <control-other-apps>)
+(allow signal (target same-sandbox))
 (deny mach-lookup <background-helpers> (xpc-service-name "com.example.helper"))
 "##;
     let kept = [
@@ -190,6 +193,8 @@ fn learning_mode_reports_instead_of_blocking() {
     let context = context(Path::new("/Users/nobody-here"));
     let mut policy = restrictive_policy();
     policy.sensitive.other_app_data = false;
+    policy.sensitive.clipboard = false;
+    policy.sensitive.identify_mac = false;
     policy.raw_sbpl = None;
     let enforce = policy.profile(&context, Mode::Enforce).unwrap();
     let learn = policy.profile(&context, Mode::Learn).unwrap();
@@ -233,6 +238,9 @@ impl Home {
             "Library/LaunchAgents/file",
             "Library/Preferences/file.plist",
             "Library/Preferences/ByHost/file.plist",
+            "Library/Preferences/com.apple.file.plist",
+            "Library/Preferences/com.example.App.plist",
+            "Library/Preferences/com.example.Apple.plist",
             "Library/Preferences/Some App/file",
             "Library/Application Support/buckle/policies/file",
             ".ssh/id",
@@ -278,8 +286,11 @@ fn defaults_block_sensitive_locations_only() {
         (".ssh/id", "--"),
         ("Library/Keychains/file", "--"),
         ("Library/LaunchAgents/file", "r-"),
-        ("Library/Preferences/file.plist", "r-"),
-        ("Library/Preferences/ByHost/file.plist", "r-"),
+        ("Library/Preferences/file.plist", "--"),
+        ("Library/Preferences/ByHost/file.plist", "--"),
+        ("Library/Preferences/com.apple.file.plist", "r-"),
+        ("Library/Preferences/com.example.App.plist", "r-"),
+        ("Library/Preferences/com.example.Apple.plist", "--"),
         ("Library/Preferences/Some App/file", "rw"),
         (".zshrc", "r-"),
         ("Library/Application Support/buckle/policies/file", "--"),
@@ -340,7 +351,7 @@ fn an_app_inside_a_blocked_folder_can_still_load() {
 }
 
 #[test]
-fn changing_itself_is_separate_from_changing_other_apps() {
+fn changing_itself_is_separate_from_changing_installed_apps() {
     let home = Home::new();
     // `bin` counts as a program folder; `Downloads` doesn't.
     for folder in ["bin", "Downloads"] {
@@ -353,7 +364,7 @@ fn changing_itself_is_separate_from_changing_other_apps() {
             Policy::new(AppRef { path: home.path.join(folder).join("Own.app"), ..app() });
         for (itself, others) in [(false, false), (true, false), (false, true), (true, true)] {
             policy.permissions.change_itself = itself;
-            policy.permissions.change_other_apps = others;
+            policy.permissions.change_installed_apps = others;
             assert_eq!(home.access(&policy, &own), if itself { "rw" } else { "r-" });
             let writable = others || folder == "Downloads";
             assert_eq!(home.access(&policy, &other), if writable { "rw" } else { "r-" });
@@ -413,6 +424,72 @@ fn read_only_covers_every_setting_and_allows_exceptions() {
     policy.set_path(&home.path.join("Documents/Work"), Some(Access::ReadWrite));
     assert_eq!(home.access(&policy, "Documents/Work/file"), "rw");
     assert_eq!(home.access(&policy, "Documents/file"), "r-");
+}
+
+#[test]
+fn settings_of_other_apps_follow_their_data() {
+    let home = Home::new();
+    let file = "Library/Preferences/file.plist";
+    let mut policy = Policy::new(app());
+    policy.set_path(&home.path.join(file), Some(Access::ReadOnly));
+    assert_eq!(home.access(&policy, file), "r-", "one app can be allowed");
+    policy.files.custom.clear();
+    policy.sensitive.other_app_data = true;
+    assert_eq!(home.access(&policy, file), "rw");
+    policy.sensitive.other_app_data = false;
+    policy.set_path(&home.path.join("Library"), Some(Access::None));
+    for file in ["file.plist", "com.apple.file.plist", "com.example.App.plist", "Some App/file"] {
+        let file = format!("Library/Preferences/{file}");
+        assert_eq!(home.access(&policy, &file), "--", "a blocked Library stays blocked: {file}");
+    }
+}
+
+#[test]
+fn stopping_other_apps_is_part_of_controlling_them() {
+    let home = Home::new();
+    let mut other = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let mut policy = Policy::new(app());
+    // Signal 0 only checks for permission.
+    let probe = format!("kill -0 {}", other.id());
+    let blocked = !home.sandboxed(&policy, &probe);
+    let own = home.sandboxed(&policy, "sleep 60 & kill $!");
+    policy.permissions.control_other_apps = true;
+    let allowed = home.sandboxed(&policy, &probe);
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(blocked && own && allowed, "{blocked} {own} {allowed}");
+}
+
+#[test]
+fn the_clipboard_can_be_blocked() {
+    let home = Home::new();
+    let mut policy = Policy::new(app());
+    assert!(home.sandboxed(&policy, "/usr/bin/pbpaste > /dev/null"));
+    policy.sensitive.clipboard = false;
+    assert!(!home.sandboxed(&policy, "/usr/bin/pbpaste > /dev/null"));
+    assert!(!home.sandboxed(&policy, "echo test | /usr/bin/pbcopy"));
+}
+
+/// Looks for this Mac's real IDs in what Apple's own tools print. A failure doesn't show them.
+#[test]
+fn hardware_ids_can_be_hidden() {
+    let home = Home::new();
+    let host = "Library/Preferences/ByHost";
+    let platform = "/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice";
+    let find = |key: &str| {
+        format!("id=$({platform} | awk -F'\"' '/{key}/ {{print $4}}'); test -n \"$id\"")
+    };
+    let mut policy = Policy::new(app());
+    for key in ["IOPlatformUUID", "IOPlatformSerialNumber"] {
+        policy.sensitive.identify_mac = true;
+        assert!(home.sandboxed(&policy, &find(key)), "{key}");
+        policy.sensitive.identify_mac = false;
+        assert!(!home.sandboxed(&policy, &find(key)), "{key}");
+    }
+    assert!(!home.sandboxed(&policy, &format!("ls {host}")));
+    // The files themselves stay readable.
+    policy.sensitive.other_app_data = true;
+    assert!(home.sandboxed(&policy, &format!("cat {host}/file.plist")));
 }
 
 #[test]
@@ -579,7 +656,7 @@ fn damaged_policies_are_errors() {
         ("missing version", without("version")),
         ("unknown setting", good.replace("network", "netwrok")),
         ("unknown value", good.replace("\"full\"", "\"some\"")),
-        ("newer version", good.replace("version = 3", "version = 4")),
+        ("newer version", good.replace("version = 4", "version = 5")),
         ("relative path", good.replace("/Applications", "Applications")),
     ] {
         assert!(Policy::from_toml(&text).is_err(), "{name}");
@@ -597,6 +674,8 @@ fn old_policies_are_upgraded_without_loosening_or_breaking_them() {
         "cloud_storage",
         "other_app_data",
         "change_itself",
+        "clipboard",
+        "identify_mac",
         "leave_sandbox",
     ];
     let old: Vec<_> = policy.to_toml().unwrap().lines().map(str::to_owned).collect();
@@ -604,20 +683,26 @@ fn old_policies_are_upgraded_without_loosening_or_breaking_them() {
     let old = old.collect::<Vec<_>>().join("\n");
     assert!(Policy::from_toml(&old).is_err(), "the current version needs every setting");
 
-    let upgraded = Policy::from_toml(&old.replace("version = 3", "version = 1")).unwrap();
+    let old = old.replace("version = 4", "version = 1");
+    let old = old.replace("change_installed_apps", "change_other_apps");
+    let upgraded = Policy::from_toml(&old).unwrap();
     let files = &upgraded.files;
     for access in [files.music, files.movies, files.pictures, files.cloud_storage] {
         assert_eq!(access, Access::None, "follows the home folder");
     }
     assert!(upgraded.sensitive.other_app_data, "was always allowed");
+    assert!(upgraded.sensitive.clipboard && upgraded.sensitive.identify_mac);
     assert!(!upgraded.permissions.leave_sandbox);
-    assert!(upgraded.to_toml().unwrap().contains("version = 3"));
+    assert!(upgraded.to_toml().unwrap().contains("version = 4"));
 
     for allowed in [false, true] {
-        policy.permissions.change_other_apps = allowed;
-        let text = policy.to_toml().unwrap().replace("version = 3", "version = 2");
+        policy.permissions.change_installed_apps = allowed;
+        let text = policy.to_toml().unwrap().replace("version = 4", "version = 2");
+        let text = text.replace("change_installed_apps", "change_other_apps");
         let old: Vec<_> = text.lines().filter(|l| !l.starts_with("change_itself")).collect();
         let upgraded = Policy::from_toml(&old.join("\n")).unwrap();
         assert_eq!(upgraded.permissions.change_itself, allowed, "was part of the other setting");
+        assert_eq!(upgraded.permissions.change_installed_apps, allowed);
+        assert!(upgraded.permissions.control_other_apps, "keeps its value");
     }
 }

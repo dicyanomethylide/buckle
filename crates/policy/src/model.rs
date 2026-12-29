@@ -6,7 +6,7 @@ use toml::{Table, Value};
 
 use crate::{Error, Result};
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 /// Everything stored about one app.
 ///
@@ -42,7 +42,7 @@ pub struct Permissions {
     pub network: Network,
     /// Launch Services, tmux and Docker. What they start runs without any of these restrictions.
     pub open_other_apps: bool,
-    /// Apple Events.
+    /// Apple Events, and signals to other processes.
     pub control_other_apps: bool,
     /// XPC services inside the app's own bundle, which macOS starts outside the sandbox.
     pub background_helpers: bool,
@@ -51,8 +51,8 @@ pub struct Permissions {
     /// Its own bundle or program. A changed app runs its changes without restrictions when opened from
     /// Finder.
     pub change_itself: bool,
-    /// Program folders, other apps' preferences, and signals to other processes.
-    pub change_other_apps: bool,
+    /// Program folders such as `/Applications`.
+    pub change_installed_apps: bool,
     /// Programs that macOS only runs outside a sandbox, such as `login` and `sudo`, other terminals,
     /// and mounting disks. Newer than the rest; policies without it keep it blocked.
     #[serde(default)]
@@ -73,8 +73,13 @@ pub struct Sensitive {
     pub keychains: bool,
     pub browser_profiles: bool,
     /// What other apps keep in the user's Library, including browsers that `browser_profiles`
-    /// doesn't know. The app's own folders are recognised by name.
+    /// doesn't know, and their settings. The app's own are recognised by name. Apple's settings stay
+    /// readable, because many apps need them.
     pub other_app_data: bool,
+    /// Copy, paste, and drag and drop; macOS has one service for all of them.
+    pub clipboard: bool,
+    /// Serial numbers and other permanent IDs of the hardware. Licenses are often tied to them.
+    pub identify_mac: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,20 +157,22 @@ pub enum Setting {
     Keychains,
     BrowserProfiles,
     OtherAppData,
+    Clipboard,
+    IdentifyMac,
     Network,
     OpenOtherApps,
     ControlOtherApps,
     BackgroundHelpers,
     RunAtLogin,
     ChangeItself,
-    ChangeOtherApps,
+    ChangeInstalledApps,
     LeaveSandbox,
     /// Blocked whatever the policy says.
     Always,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 24] = [
+    pub const ALL: [Setting; 26] = [
         Setting::Home,
         Setting::Documents,
         Setting::Desktop,
@@ -181,13 +188,15 @@ impl Setting {
         Setting::Keychains,
         Setting::BrowserProfiles,
         Setting::OtherAppData,
+        Setting::Clipboard,
+        Setting::IdentifyMac,
         Setting::Network,
         Setting::OpenOtherApps,
         Setting::ControlOtherApps,
         Setting::BackgroundHelpers,
         Setting::RunAtLogin,
         Setting::ChangeItself,
-        Setting::ChangeOtherApps,
+        Setting::ChangeInstalledApps,
         Setting::LeaveSandbox,
         Setting::Always,
     ];
@@ -210,13 +219,15 @@ impl Setting {
             Setting::Keychains => "keychains",
             Setting::BrowserProfiles => "browser-profiles",
             Setting::OtherAppData => "other-app-data",
+            Setting::Clipboard => "clipboard",
+            Setting::IdentifyMac => "identify-mac",
             Setting::Network => "network",
             Setting::OpenOtherApps => "open-other-apps",
             Setting::ControlOtherApps => "control-other-apps",
             Setting::BackgroundHelpers => "background-helpers",
             Setting::RunAtLogin => "run-at-login",
             Setting::ChangeItself => "change-itself",
-            Setting::ChangeOtherApps => "change-other-apps",
+            Setting::ChangeInstalledApps => "change-installed-apps",
             Setting::LeaveSandbox => "leave-sandbox",
             Setting::Always => "always",
         }
@@ -248,6 +259,9 @@ impl AppRef {
     }
 }
 
+/// Each brings a policy file to the next version, starting with version 1.
+const UPGRADES: [fn(&mut Table); 3] = [upgrade_from_1, upgrade_from_2, upgrade_from_3];
+
 /// Adds what version 1 didn't have. The new folders used to follow the home folder. Other apps' data was
 /// always allowed, and stays so: blocking it could break an app that works.
 fn upgrade_from_1(table: &mut Table) {
@@ -270,7 +284,21 @@ fn upgrade_from_2(table: &mut Table) {
     {
         permissions.entry("change_itself").or_insert(other);
     }
-    table.insert("version".into(), VERSION.into());
+}
+
+/// Adds what version 3 didn't have and always allowed. Changing other apps also covered their settings,
+/// now part of their data, and signals, now part of controlling them.
+fn upgrade_from_3(table: &mut Table) {
+    if let Some(Value::Table(sensitive)) = table.get_mut("sensitive") {
+        for name in ["clipboard", "identify_mac"] {
+            sensitive.entry(name).or_insert(Value::Boolean(true));
+        }
+    }
+    if let Some(Value::Table(permissions)) = table.get_mut("permissions")
+        && let Some(change) = permissions.remove("change_other_apps")
+    {
+        permissions.insert("change_installed_apps".into(), change);
+    }
 }
 
 /// Stable across releases, unlike the standard library's hasher.
@@ -290,11 +318,11 @@ impl Policy {
             permissions: Permissions {
                 network: Network::Full,
                 open_other_apps: false,
-                control_other_apps: true,
+                control_other_apps: false,
                 background_helpers: false,
                 run_at_login: false,
                 change_itself: false,
-                change_other_apps: false,
+                change_installed_apps: false,
                 leave_sandbox: false,
                 own_sandbox: OwnSandbox::Keep,
             },
@@ -304,6 +332,8 @@ impl Policy {
                 keychains: false,
                 browser_profiles: false,
                 other_app_data: false,
+                clipboard: true,
+                identify_mac: true,
             },
             files: Files {
                 home: Access::ReadWrite,
@@ -323,13 +353,11 @@ impl Policy {
 
     pub fn from_toml(text: &str) -> Result<Self> {
         let mut table: Table = toml::from_str(text).map_err(|e| Error::new(e.to_string()))?;
-        match table.get("version").and_then(Value::as_integer) {
-            Some(1) => {
-                upgrade_from_1(&mut table);
-                upgrade_from_2(&mut table);
+        if let Some(version @ 1..=3) = table.get("version").and_then(Value::as_integer) {
+            for upgrade in &UPGRADES[version as usize - 1..] {
+                upgrade(&mut table);
             }
-            Some(2) => upgrade_from_2(&mut table),
-            _ => {}
+            table.insert("version".into(), VERSION.into());
         }
         let policy: Policy =
             table.try_into().map_err(|e: toml::de::Error| Error::new(e.to_string()))?;

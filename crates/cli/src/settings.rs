@@ -7,14 +7,18 @@ Settings:
   network                                                  off | this-mac | full
   open-other-apps, control-other-apps                      allow | block
   background-helpers, run-at-login, leave-sandbox          allow | block
-  change-itself, change-other-apps                         allow | block
+  change-itself, change-installed-apps                     allow | block
   own-sandbox                                              keep | off | helpers
   ssh, gnupg, keychains, browser-profiles, other-app-data  allow | block
+  clipboard, identify-mac                                  allow | block
 
-`home` leaves out ~/Library. `other-app-data` covers what apps keep there; the app's own folders are
-recognised by name and stay allowed. If one is missed, allow it with `buckle path`.
+`home` leaves out ~/Library. `other-app-data` covers what apps keep there, and their settings. The app's own
+are recognised by name and stay allowed. If one is missed, allow it with `buckle path`.
+`control-other-apps` is automation, and stopping other apps.
 `browser-profiles` covers Safari, Chrome, Firefox, Arc, Brave, Edge, Vivaldi, Opera, Chromium and Zen, whatever
 `other-app-data` says. Allowing it opens all of them. Unlisted browsers follow `other-app-data`.
+`clipboard` is copy, paste, and drag and drop. `identify-mac` is serial numbers and other hardware IDs; without
+them, licensed software may think it is on another Mac.
 `cloud-storage` is iCloud Drive and services such as Dropbox.
 Camera, microphone, screen recording and similar permissions are in System Settings, not here.
 `network` can't filter by website or by local network.

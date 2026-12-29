@@ -21,21 +21,30 @@ const PRIVATE: [(Setting, &str, &str); 5] = [
     (Setting::Ssh, "SSH keys", ""),
     (Setting::Gnupg, "GnuPG keys", ""),
     (Setting::Keychains, "Keychain files", "Apps can still ask macOS for keychain items"),
+    (Setting::Clipboard, "Clipboard", "Also covers drag and drop"),
+    (
+        Setting::IdentifyMac,
+        "Identify this Mac",
+        "Serial numbers and hardware IDs. Some licenses need them",
+    ),
+];
+
+const OTHER_APPS: [(Setting, &str, &str); 5] = [
+    (Setting::OtherAppData, "Data and settings", ""),
     (
         Setting::BrowserProfiles,
         "Browser data",
-        "Safari, Chrome, Firefox and 7 others. Unlisted browsers count as other apps' data",
+        "Safari, Chrome, Firefox and 7 others. Unlisted browsers count as other apps",
     ),
-    (Setting::OtherAppData, "Other apps' data", ""),
+    (Setting::OpenOtherApps, "Open apps and links", "They run without restrictions"),
+    (Setting::ControlOtherApps, "Control and quit", ""),
+    (Setting::ChangeInstalledApps, "Change installed apps", ""),
 ];
 
-const SYSTEM: [(Setting, &str, &str); 7] = [
-    (Setting::OpenOtherApps, "Open other apps and links", "They run without restrictions"),
-    (Setting::ControlOtherApps, "Control other apps", ""),
+const THIS_APP: [(Setting, &str, &str); 4] = [
+    (Setting::ChangeItself, "Change itself", "Some apps need this to update"),
     (Setting::BackgroundHelpers, "Background helpers", "They run without restrictions"),
     (Setting::RunAtLogin, "Run at login", ""),
-    (Setting::ChangeItself, "Change itself", "Some apps need this to update"),
-    (Setting::ChangeOtherApps, "Change other apps", ""),
     (
         Setting::LeaveSandbox,
         "Leave the sandbox",
@@ -125,8 +134,9 @@ impl MainWindow {
             rows.collect::<Vec<_>>()
         };
         let private = switches(&PRIVATE);
-        let mut system = vec![network];
-        system.extend(switches(&SYSTEM));
+        let other_apps = switches(&OTHER_APPS);
+        let mut this_app = vec![network];
+        this_app.extend(switches(&THIS_APP));
 
         let own_sandbox = self.render_own_sandbox(page, policy, theme, cx);
         let entity = cx.entity();
@@ -137,7 +147,8 @@ impl MainWindow {
             .children(own_sandbox)
             .child(section("Files and folders", theme, files))
             .child(section("Private data", theme, private))
-            .child(section("System", theme, system))
+            .child(section("Other apps", theme, other_apps))
+            .child(section("This app", theme, this_app))
             .child(div().text_xs().text_color(theme.secondary).child(text!(
                 "Camera, microphone, screen recording and similar permissions are in System Settings."
             )))

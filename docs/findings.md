@@ -126,6 +126,23 @@ rule with a filter beats a plain `(deny user-preference-write)`. An early guard 
 three apps write to the user's real preference files. The working guard names the domain:
 `(deny user-preference-write (preference-domain "<bundle id>"))`.
 
+## Clipboard and hardware IDs
+
+Checked on 26C91 with `sandbox-exec`, a small AppKit program and Apple's own tools.
+
+- Blocking the service `com.apple.pasteboard.1` stops copying, pasting, private pasteboards and the drag pasteboard.
+  A small AppKit window still opens. Test, for `pbcopy` and `pbpaste`.
+- `(deny iokit-get-properties (iokit-property-regex …))` hides driver properties by name, for `ioreg` and
+  `system_profiler` too. `gethostuuid` is a separate route: system call 142. Test, for the hardware UUID and serial.
+- Files in some Library folders have the hardware UUID in their names, so listing those folders is blocked as well.
+  Opening a file by its name still works.
+- Still readable with `identify-mac` blocked: the disk's UUID (`diskutil`), the computer name (`scutil`, `hostname`),
+  the current network address (`ifconfig`; a private one on the Mac tested), and the boot session ID.
+- `kern.uuid` is the kernel build's ID, not the Mac's.
+- Other apps' preferences can be hidden only with `user-preference-read` and a file rule together; either one alone
+  leaves them readable. macOS allows access if either
+  one does, so allowing a single file is enough. The log names the domain (`user-preference-read com.example.app`).
+
 ## Still open
 
 - Whether Spotlight reveals names or contents of blocked files.
@@ -143,7 +160,7 @@ Checked on 26C91 with `sandbox-exec` and throwaway programs, unless noted.
   the program then runs **without any restrictions**, as does everything it starts.
 - The filter `(file-mode #o4000)` matches setuid programs. The setting `leave-sandbox` uses it. Other programs the
   app starts stay restricted.
-- Many apps keep their own folder in `~/Library/Preferences`. `change-other-apps` therefore protects only preference
+- Many apps keep their own folder in `~/Library/Preferences`. `other-app-data` therefore protects only preference
   files there (`*.plist*` at the top level and in `ByHost`). Tried against it, all blocked: editing, creating,
   renaming over, hard links, deleting, other letter case, and moving `ByHost` or a parent folder.
 - `/private/var/run/syslog` is a local socket that ordinary apps write to. It is allowed even with the network off.
