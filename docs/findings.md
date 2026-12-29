@@ -16,7 +16,7 @@ Tools: Rust 1.101.0, Command Line Tools 27.3.0.0.1796019205 (no Xcode), and a di
 | `sandbox_init_with_parameters` loads `libsandbox.1.dylib` and calls create/set params, compile, then apply. `sandbox-exec` makes the same calls directly | Disassembly of both |
 | Launcher and `sandbox-exec` enforce the same profile identically | Test `matches_sandbox_exec` (4 profiles, 6 operations) |
 | `sandbox_check(pid, operation, filter, ...)` answers for **another** running process: 0 allowed, 1 denied. Filter 1 = path; `0x40000000` suppresses logging | Disassembly; test `restrictions_are_visible_from_outside` |
-| This build has 225 operations | Table in `libsandbox` |
+| This build has 210 operations, described in [sbpl-operations.md](sbpl-operations.md) | Table and limit in `libsandbox` |
 
 ## Enforcement
 
@@ -150,6 +150,9 @@ sound. The logs of three real apps were used to extend it.
 
 - `(deny default (with message …) (with errno EACCES))` works, so whatever nothing allows is logged under buckle's own
   tag. `(allow default (with report) …)` does the same for learning mode.
+- With `(version 1)`, which buckle uses, `(deny default)` leaves 67 of the 210 operations allowed, because the compiler
+  adds rules of its own. A command under `buckle try --deny-by-default` could read details of a process outside its
+  sandbox. The [list of operations](sbpl-operations.md) names them.
 - zsh, git, clang, Python, node and curl run with about ten allow rules. HTTPS also needs `configd` and `trustd`.
 - An AppKit window needs about 20 services and the driver class `IOSurfaceRootUserClient`. Metal adds
   `AGXDeviceUserClient` and `MTLCompilerService`; sound needs `com.apple.audio*`.

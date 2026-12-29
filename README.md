@@ -65,6 +65,7 @@ extra choice.
 - [Compatibility](docs/compatibility.md): tested apps, and what buckle can promise
 - [Development](docs/development.md): how it works, building and testing
 - [Findings](docs/findings.md): how Seatbelt really behaves, and how each claim was checked
+- [Sandbox operations](docs/sbpl-operations.md): what each of the 210 operations controls
 
 ## License
 
