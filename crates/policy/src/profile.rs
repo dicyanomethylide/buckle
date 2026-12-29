@@ -3,6 +3,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use crate::paths::resolve;
+use crate::strict;
 use crate::{Access, Error, Network, OwnSandbox, Policy, Result, Setting};
 
 /// Facts about this Mac and this launch that the profile depends on.
@@ -15,7 +16,7 @@ pub struct Context {
     pub bundled_services: Vec<String>,
     /// The app's helpers that sandbox themselves. Only used for [`OwnSandbox::Helpers`].
     pub sandboxing_helpers: Vec<PathBuf>,
-    /// The app's own files and folders in the [`DATA_FOLDERS`]. None of them may be a link.
+    /// The app's own files and folders in the [`DATA_FOLDERS`] and [`strict::OWN_FOLDERS`]. None of them may be a link.
     pub own_data: Vec<PathBuf>,
 }
 
@@ -115,6 +116,7 @@ const FOLDERS_NAMING_THE_MAC: [&str; 6] = [
     "/Library/Preferences/ByHost",
 ];
 
+const TERMINALS: &str = r##"(regex #"^/dev/ttys")"##;
 const SETUID: &str = "(file-mode #o4000)";
 
 /// The files `cfprefsd` keeps preferences in, directly in the preferences folder or in `ByHost`. Many
@@ -162,12 +164,20 @@ impl Policy {
         let mut out =
             Builder { mode, tag: self.app.log_tag(), sbpl: String::new(), params: Vec::new() };
         out.line("(version 1)");
-        out.line("(allow default)");
+        let strict = self.experimental.deny_by_default;
+        if strict {
+            out.block(Setting::DenyByDefault, "default", "");
+        } else {
+            out.line("(allow default)");
+        }
         if mode == Mode::Learn {
             let (operation, path) = LEARNING_MARKER;
             out.line(&format!("(deny {operation} (literal {}))", quote(path)));
         }
 
+        if strict {
+            self.write_allowances(context, &mut out);
+        }
         let rules = self.file_rules(context)?;
         let preferences = resolve(&context.home.join("Library/Preferences"))?;
         self.write_file_rules(context, &rules, &preferences, &mut out)?;
@@ -179,17 +189,20 @@ impl Policy {
         if self.permissions.leave_sandbox {
             // macOS refuses to run setuid programs in a sandbox, so they can only run without one.
             out.line(&format!("(allow process-exec* (with no-sandbox) {SETUID})"));
+            if strict {
+                out.allow("file-read-data file-write-data", TERMINALS);
+                out.allow("file-mount file-unmount", "");
+            }
         } else {
             // Refused anyway, but this way it shows up in the log.
             out.block(Setting::LeaveSandbox, "process-exec*", SETUID);
             // Typing into the terminal that started the app would run commands without restrictions.
             out.block(Setting::LeaveSandbox, "file-ioctl", "(ioctl-command TIOCSTI)");
-            let terminals = r##"(regex #"^/dev/ttys")"##;
-            out.block(Setting::LeaveSandbox, "file-read-data file-write-data", terminals);
+            out.block(Setting::LeaveSandbox, "file-read-data file-write-data", TERMINALS);
             // macOS marks the terminals an app opened itself.
             out.allow(
                 "file-read-data file-write-data",
-                &format!("(require-all {terminals} (extension \"com.apple.sandbox.pty\"))"),
+                &format!("(require-all {TERMINALS} (extension \"com.apple.sandbox.pty\"))"),
             );
             // A disk mounted over a folder replaces its contents.
             out.block(Setting::LeaveSandbox, "file-mount", "");
@@ -219,6 +232,49 @@ impl Policy {
         Ok(Profile { sbpl: out.sbpl, params: out.params })
     }
 
+    /// For deny-by-default policies: what a program can't do without, and what the switches open. Comes
+    /// first, so that the rules of all other settings win.
+    fn write_allowances(&self, context: &Context, out: &mut Builder) {
+        out.section("Allowed by default");
+        for (operations, filter) in strict::BASE {
+            out.allow(operations, filter);
+        }
+        for (setting, allowances) in strict::ALLOWANCES {
+            if self.clone().switch_mut(setting).is_some_and(|on| *on) {
+                for (operations, filter) in allowances {
+                    out.allow(operations, filter);
+                }
+            }
+        }
+        for (operations, filter) in strict::QUIET {
+            out.block_quietly(operations, filter);
+        }
+        if !self.experimental.system_services {
+            out.block_quietly("mach-lookup", strict::QUIET_SERVICES);
+        }
+        let (permissions, sensitive) = (&self.permissions, &self.sensitive);
+        let mut allow = |allowed: bool, operations: &str, filter: &str| {
+            if allowed {
+                out.allow(operations, filter);
+            }
+        };
+        allow(permissions.network == Network::Full, "network*", "");
+        allow(permissions.network != Network::Off, "system-socket", "");
+        allow(permissions.network != Network::Off, "mach-lookup", strict::NETWORK_SERVICES);
+        allow(permissions.open_other_apps, "lsopen", "");
+        allow(permissions.open_other_apps, "mach-lookup", strict::LAUNCH_SERVICES);
+        allow(permissions.control_other_apps, "appleevent-send signal", "");
+        allow(permissions.run_at_login, "job-creation", "");
+        allow(sensitive.clipboard, "mach-lookup", CLIPBOARD_SERVICES);
+        let settings = "user-preference-read user-preference-write";
+        allow(sensitive.other_app_data, settings, "");
+        if permissions.background_helpers {
+            for service in &context.bundled_services {
+                out.allow("mach-lookup", &format!("(xpc-service-name {})", quote(service)));
+            }
+        }
+    }
+
     fn write_file_rules(
         &self,
         context: &Context,
@@ -226,16 +282,30 @@ impl Policy {
         preferences: &Path,
         out: &mut Builder,
     ) -> Result<()> {
+        let strict = self.experimental.deny_by_default;
         if rules.values().all(|&(access, _)| access == Access::ReadWrite) {
             return Ok(());
         }
         out.section("Files");
+        let library = resolve(&context.home.join("Library"))?;
         // Path order puts every folder before its contents.
         for (path, &(access, setting)) in rules {
-            let outer = path.parent().map_or(Access::ReadWrite, |p| effective(rules, p));
+            let start = if strict { Access::None } else { Access::ReadWrite };
+            let outer = path.parent().map_or(start, |p| effective(rules, p));
+            if access == Access::None && outer == access {
+                // Closed by the default rule already, unless the app is in a folder the user closed.
+                let by_default = setting == Setting::DenyByDefault
+                    && path.parent().is_none_or(|p| closed_by_default(rules, p));
+                // These only ask for read-only. What closes the folder is the setting around it.
+                if by_default
+                    || matches!(setting, Setting::RunAtLogin | Setting::ChangeInstalledApps)
+                {
+                    continue;
+                }
+            }
             if access == outer {
                 // Same effect as the outer folder, but the log should name the inner setting.
-                if access == Access::ReadWrite || setting == Setting::Home {
+                if access == Access::ReadWrite || (setting == Setting::Home && !strict) {
                     continue;
                 }
             }
@@ -243,6 +313,12 @@ impl Policy {
             let inside = format!("(subpath {param})");
             if setting == Setting::OtherAppData && path == preferences {
                 self.write_settings_rules(path, &param, out);
+                if outer == Access::None {
+                    out.allow(
+                        "file-read-metadata",
+                        &format!("(literal {param}) {}", parents(&param)),
+                    );
+                }
                 continue;
             }
             if access == Access::None {
@@ -265,7 +341,14 @@ impl Policy {
                 out.allow("file-read-metadata", &parents(&param));
             }
             // A folder blocked from further out stays blocked completely.
-            if setting == Setting::OtherAppData && outer == Access::ReadWrite {
+            if strict && setting == Setting::DenyByDefault && *path == library {
+                for folder in strict::OWN_FOLDERS {
+                    let folder = resolve(&context.home.join(folder))?;
+                    let param = out.param(folder.clone());
+                    self.reopen_own_data(context, &folder, &param, out);
+                }
+            }
+            if setting == Setting::OtherAppData && chosen_around(rules, path) == Access::ReadWrite {
                 self.reopen_own_data(context, path, &param, out);
             }
         }
@@ -348,9 +431,15 @@ impl Policy {
     fn file_rules(&self, context: &Context) -> Result<FileRules> {
         let home = &context.home;
         let files = &self.files;
+        let strict = self.experimental.deny_by_default;
+        let library = if strict {
+            (Access::None, Setting::DenyByDefault)
+        } else {
+            (Access::ReadWrite, Setting::Home)
+        };
         let mut rules: Vec<(PathBuf, Access, Setting)> = vec![
             (home.clone(), files.home, Setting::Home),
-            (home.join("Library"), Access::ReadWrite, Setting::Home),
+            (home.join("Library"), library.0, library.1),
             (home.join("Documents"), files.documents, Setting::Documents),
             (home.join("Desktop"), files.desktop, Setting::Desktop),
             (home.join("Downloads"), files.downloads, Setting::Downloads),
@@ -359,12 +448,27 @@ impl Policy {
             (home.join("Pictures"), files.pictures, Setting::Pictures),
             (PathBuf::from("/Volumes"), files.external_volumes, Setting::ExternalVolumes),
         ];
+        if strict {
+            rules.push(("/".into(), Access::None, Setting::DenyByDefault));
+            let readable = strict::READABLE.map(PathBuf::from);
+            rules.extend(readable.map(|p| (p, Access::ReadOnly, Setting::DenyByDefault)));
+            rules.push((strict::WRITABLE.into(), Access::ReadWrite, Setting::DenyByDefault));
+            if self.experimental.windows {
+                let folders = strict::WINDOW_FOLDERS.map(|p| home.join(p));
+                rules.extend(folders.map(|p| (p, Access::ReadOnly, Setting::DenyByDefault)));
+            }
+        }
         for folder in CLOUD_FOLDERS {
             rules.push((home.join(folder), files.cloud_storage, Setting::CloudStorage));
         }
         let mut block = |setting: Setting, allowed: bool, access: Access, paths: &[&str]| {
             if !allowed {
                 rules.extend(paths.iter().map(|p| (home.join(p), access, setting)));
+            } else if strict {
+                // Elsewhere in the home folder, allowing something leaves it to the folder settings.
+                let outside =
+                    paths.iter().filter(|p| p.starts_with('/') || p.starts_with("Library/"));
+                rules.extend(outside.map(|p| (home.join(p), Access::ReadWrite, setting)));
             }
         };
         let sensitive = &self.sensitive;
@@ -417,18 +521,21 @@ impl Policy {
             *access = custom.access.min(*access);
         }
         resolved.extend(chosen.into_iter().map(|(p, access)| (p, (access, Setting::CustomPath))));
-        // Part of Library staying readable must not reopen a Library the user blocked.
-        let preferences = resolve(&home.join("Library/Preferences"))?;
-        let outer = preferences.parent().map_or(Access::ReadWrite, |p| effective(&resolved, p));
-        let ours = resolved.get(&preferences).is_some_and(|r| r.1 == Setting::OtherAppData);
-        if ours && outer == Access::None {
-            resolved.remove(&preferences);
+        // Other settings only add to what the user blocked, and never reopen a part of it.
+        let paths: Vec<_> = resolved.keys().cloned().collect();
+        for path in paths {
+            let (access, setting) = resolved[&path];
+            let reopens = FOLDER_SETTINGS.contains(&setting)
+                || matches!(setting, Setting::CustomPath | Setting::ChangeItself);
+            if !reopens && chosen_around(&resolved, &path) < access {
+                resolved.remove(&path);
+            }
         }
         if sensitive.browser_profiles {
             for folder in DATA_FOLDERS {
                 let folder = resolve(&home.join(folder))?;
                 let blocked = resolved.get(&folder).is_some_and(|r| r.1 == Setting::OtherAppData);
-                let outer = folder.parent().map_or(Access::ReadWrite, |p| effective(&resolved, p));
+                let outer = chosen_around(&resolved, &folder);
                 // Reopened only from this setting's own block, never from one further out.
                 if !blocked || outer != Access::ReadWrite {
                     continue;
@@ -535,6 +642,20 @@ fn effective(rules: &FileRules, path: &Path) -> Access {
     path.ancestors().find_map(|p| rules.get(p)).map_or(Access::ReadWrite, |&(access, _)| access)
 }
 
+/// Whether `path` is closed only because nothing allows it.
+fn closed_by_default(rules: &FileRules, path: &Path) -> bool {
+    let rule = path.ancestors().find_map(|p| rules.get(p));
+    rule.is_some_and(|rule| *rule == (Access::None, Setting::DenyByDefault))
+}
+
+/// The access around `path` that the user chose. What is only blocked by default doesn't count.
+fn chosen_around(rules: &FileRules, path: &Path) -> Access {
+    match path.ancestors().skip(1).find_map(|p| rules.get(p)) {
+        None | Some((_, Setting::DenyByDefault)) => Access::ReadWrite,
+        Some(&(access, _)) => access,
+    }
+}
+
 /// Links on the way to the files and folders that settings are about, such as a `.zshrc` kept in a
 /// dotfiles folder. Rules apply to what they point to, so the links need protection as well.
 fn links(home: &Path) -> Result<BTreeSet<PathBuf>> {
@@ -617,6 +738,16 @@ impl Builder {
             "({} {operations}{} (with message {message}){space}{filter})",
             action.0, action.1
         ));
+    }
+
+    /// Denies the operations without a log entry. In learning mode they are allowed, also without one.
+    fn block_quietly(&mut self, operations: &str, filter: &str) {
+        let action = match self.mode {
+            Mode::Learn => "allow",
+            Mode::Enforce => "deny",
+        };
+        let space = if filter.is_empty() { "" } else { " " };
+        self.line(&format!("({action} {operations} (with no-report){space}{filter})"));
     }
 
     fn param(&mut self, path: PathBuf) -> String {

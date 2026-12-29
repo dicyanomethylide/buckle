@@ -101,6 +101,7 @@ impl MainWindow {
             None => {
                 let note = match group.setting {
                     Setting::Always => "Always blocked",
+                    Setting::DenyByDefault => "Allowed now, or no setting for it",
                     _ => "Allowed now",
                 };
                 div().text_xs().text_color(theme.secondary).child(text!(note)).into_any_element()
@@ -176,6 +177,12 @@ fn title(setting: Setting) -> &'static str {
         Setting::ChangeItself => "changing itself",
         Setting::ChangeInstalledApps => "changing installed apps",
         Setting::LeaveSandbox => "leaving the sandbox",
+        Setting::Windows => "showing windows",
+        Setting::Gpu => "the GPU",
+        Setting::Sound => "sound",
+        Setting::Devices => "other hardware",
+        Setting::SystemServices => "system services",
+        Setting::DenyByDefault => "blocked by default",
         Setting::Always => "changing buckle or its rules",
     }
 }
@@ -189,6 +196,11 @@ fn label(change: &Change) -> String {
     match change {
         Change::Set(Setting::Network, _) => "Allow Full Network".into(),
         Change::Set(Setting::LeaveSandbox, _) => "Allow Leaving the Sandbox".into(),
+        Change::Set(Setting::Windows, _) => "Allow Windows".into(),
+        Change::Set(Setting::Gpu, _) => "Allow GPU".into(),
+        Change::Set(Setting::Sound, _) => "Allow Sound".into(),
+        Change::Set(Setting::Devices, _) => "Allow Other Hardware".into(),
+        Change::Set(Setting::SystemServices, _) => "Allow All System Services".into(),
         Change::Set(setting, value) => match Access::from_name(value) {
             Ok(level) => format!("Allow {} in {}", access(level), place(*setting)),
             Err(_) => "Allow This".into(),

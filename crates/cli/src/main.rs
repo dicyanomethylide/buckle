@@ -91,6 +91,9 @@ enum Action {
         /// Make the whole disk read-only and block controlling other apps
         #[arg(long)]
         read_only_all: bool,
+        /// Block everything that isn't allowed (experimental)
+        #[arg(long)]
+        deny_by_default: bool,
         /// Allow a file or folder inside a blocked one
         #[arg(long, value_name = "PATH")]
         allow: Vec<PathBuf>,
@@ -142,7 +145,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Action::Path { app, path, level } => buckle.set_path(&app, &path, &level),
         Action::Reset { app } => buckle.reset(&app),
         Action::Run { app, anyway, learn, args } => buckle.run(&app, anyway, learn, &args),
-        Action::Try { block, read_only, read_only_all, allow, network, mut settings, command } => {
+        Action::Try {
+            block,
+            read_only,
+            read_only_all,
+            deny_by_default,
+            allow,
+            network,
+            mut settings,
+            command,
+        } => {
+            if deny_by_default {
+                settings.insert(0, "deny-by-default=on".into());
+            }
             settings.extend(network.map(|level| format!("network={level}")));
             // If a path is given twice, the stricter rule stays.
             let paths =

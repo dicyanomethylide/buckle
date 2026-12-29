@@ -110,6 +110,38 @@ folder inside its bundle, add just that folder with **Add File or Folder…**.
 Terminal apps usually need **Leave the sandbox** to open a normal shell. That shell then runs without restrictions.
 For a restricted shell, use `buckle try zsh` in a normal terminal instead.
 
+### Experimental: deny by default
+
+Normally an app may do whatever no setting blocks. **Deny by default** turns that around: everything is blocked unless a
+setting, or this list, allows it. It is stricter, but many apps won't work, and which ones do can change with macOS.
+
+It allows only what nearly every program needs: reading macOS and developer tools, temporary files, and a few basic
+services. All other settings keep their meaning. Your home folder stays open until you change **Home folder**, except
+for `~/Library`, where only the app's own data is allowed, including its logs. These switches open more:
+
+| Setting | Command line | What it covers |
+|---|---|---|
+| Windows | `windows` | Showing windows, menus and file dialogs. Turned on for apps, because they need it to start |
+| GPU | `gpu` | Graphics with Metal |
+| Sound | `sound` | Playing sound, and MIDI |
+| Other hardware | `devices` | Such as USB devices |
+| All system services | `system-services` | Every background service, including those of other apps, unless another setting blocks it. The least safe one |
+
+```sh
+buckle set <app> deny-by-default=on
+buckle try --deny-by-default --set home=none --allow . make
+```
+
+**Activity** shows what was blocked and which switch would allow it. Files are offered one at a time, except in
+`~/Library`; for many files in one folder, add the folder with **Add File or Folder…**. Some blocked actions have no
+switch yet.
+
+File dialogs show all your files, because macOS runs them outside the app. The app can still only open what its rules
+allow, so choosing a file elsewhere gives an error.
+
+A few things that macOS tries in nearly every app, such as usage statistics and Siri, are blocked without showing up in
+**Activity**.
+
 ### Camera, microphone and other privacy permissions
 
 Permissions that macOS asks about itself, such as camera, microphone, screen recording, accessibility and contacts, are

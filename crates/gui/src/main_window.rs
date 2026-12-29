@@ -138,6 +138,8 @@ impl MainWindow {
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             // Apps and policies may have changed in the meantime.
             cx.observe_window_activation(window, |this, window, cx| {
+                // The accent color, too.
+                cx.notify();
                 if window.is_window_active() {
                     this.refresh_running(cx);
                     this.reload_policy(cx);

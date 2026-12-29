@@ -52,6 +52,18 @@ const THIS_APP: [(Setting, &str, &str); 4] = [
     ),
 ];
 
+const EXPERIMENTAL: [(Setting, &str, &str); 5] = [
+    (Setting::Windows, "Windows", "Nearly every app needs this"),
+    (Setting::Gpu, "GPU", ""),
+    (Setting::Sound, "Sound", "And MIDI"),
+    (Setting::Devices, "Other hardware", ""),
+    (
+        Setting::SystemServices,
+        "All system services",
+        "Including those of other apps, except what is blocked above",
+    ),
+];
+
 const LEVELS: [&str; 3] = ["Blocked", "Read only", "Read & write"];
 const NETWORK: [(Network, &str); 3] =
     [(Network::Off, "Off"), (Network::ThisMac, "This Mac"), (Network::Full, "Full")];
@@ -137,6 +149,24 @@ impl MainWindow {
         let other_apps = switches(&OTHER_APPS);
         let mut this_app = vec![network];
         this_app.extend(switches(&THIS_APP));
+        let deny_switches = switches(&EXPERIMENTAL);
+
+        let on = policy.experimental.deny_by_default;
+        let mut experimental = vec![{
+            let entity = cx.entity();
+            let control = switch("deny-by-default", "Deny by default", on, theme, {
+                on_click(move |_, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.change(cx, |policy| policy.set_deny_by_default(!on));
+                    });
+                })
+            });
+            let detail = "Blocks everything that isn't allowed here. Many apps won't work";
+            row("deny-by-default", "Deny by default", detail, theme, control).into_any_element()
+        }];
+        if on {
+            experimental.extend(deny_switches);
+        }
 
         let own_sandbox = self.render_own_sandbox(page, policy, theme, cx);
         let entity = cx.entity();
@@ -149,6 +179,7 @@ impl MainWindow {
             .child(section("Private data", theme, private))
             .child(section("Other apps", theme, other_apps))
             .child(section("This app", theme, this_app))
+            .child(section("Experimental", theme, experimental))
             .child(div().text_xs().text_color(theme.secondary).child(text!(
                 "Camera, microphone, screen recording and similar permissions are in System Settings."
             )))

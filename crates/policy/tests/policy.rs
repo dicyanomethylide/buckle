@@ -19,7 +19,9 @@ fn context(home: &Path) -> Context {
         sandboxing_helpers: vec!["/Applications/Example.app/Contents/helper".into()],
         own_data: ["Own", "Expected"]
             .map(|name| home.join("Library/Application Support").join(name))
-            .to_vec(),
+            .into_iter()
+            .chain(["Library/Logs/Own", "Library/Own"].map(|name| home.join(name)))
+            .collect(),
     }
 }
 
@@ -196,8 +198,15 @@ fn learning_mode_reports_instead_of_blocking() {
     policy.sensitive.clipboard = false;
     policy.sensitive.identify_mac = false;
     policy.raw_sbpl = None;
-    let enforce = policy.profile(&context, Mode::Enforce).unwrap();
-    let learn = policy.profile(&context, Mode::Learn).unwrap();
+    for deny_by_default in [false, true] {
+        policy.set_deny_by_default(deny_by_default);
+        assert_learning_only_reports(&policy, &context);
+    }
+}
+
+fn assert_learning_only_reports(policy: &Policy, context: &Context) {
+    let enforce = policy.profile(context, Mode::Enforce).unwrap();
+    let learn = policy.profile(context, Mode::Learn).unwrap();
     assert_eq!(enforce.params, learn.params);
     let (operation, path) = LEARNING_MARKER;
     let marker = format!("(deny {operation} (literal \"{path}\"))\n");
@@ -205,7 +214,9 @@ fn learning_mode_reports_instead_of_blocking() {
     let (enforce, learn) = (text(&enforce), text(&learn).replace(&marker, ""));
     assert_eq!(enforce.lines().count(), learn.lines().count());
     for (enforce, learn) in enforce.lines().zip(learn.lines()) {
-        if enforce.starts_with("(deny")
+        if enforce.contains("(with no-report)") {
+            assert_eq!(enforce.replacen("(deny", "(allow", 1), learn);
+        } else if enforce.starts_with("(deny")
             && !enforce.contains("<always>")
             && !enforce.contains("<leave-sandbox>")
         {
@@ -299,6 +310,114 @@ fn defaults_block_sensitive_locations_only() {
     }
     // A blocked folder that doesn't exist yet can't be created either.
     assert!(!home.sandboxed(&policy, "mkdir .gnupg"));
+}
+
+/// Every setting has to mean the same whichever way round the policy works.
+#[test]
+fn deny_by_default_is_never_looser() {
+    let home = Home::new();
+    fs::create_dir_all(home.path.join("Library/Application Support/Own")).unwrap();
+    fs::write(home.path.join("Library/Application Support/Own/file"), "dummy").unwrap();
+    fs::create_dir_all(home.path.join("Library/Caches/Other")).unwrap();
+    fs::create_dir_all(home.path.join("Library/Logs")).unwrap();
+    fs::write(home.path.join("Library/Caches/Other/file"), "dummy").unwrap();
+    // The test's home is in the temporary folder, which is open. Close it again, as `/Users` is.
+    let temporary = home.path.parent().unwrap().to_owned();
+    let mut policy = Policy::new(app());
+    policy.set_deny_by_default(true);
+    assert!(policy.experimental.windows, "an app can't start without");
+    for (file, expected) in [
+        ("file", "rw"),
+        ("Documents/file", "rw"),
+        ("Library/file", "--"),
+        ("Library/Application Support/Own/file", "rw"),
+        ("Library/Caches/Other/file", "--"),
+        ("Library/Keychains/file", "--"),
+        ("Library/LaunchAgents/file", "r-"),
+        ("Library/Preferences/file.plist", "--"),
+        ("Library/Preferences/com.example.App.plist", "r-"),
+        ("Library/Preferences/Some App/file", "--"),
+        (".ssh/id", "--"),
+        (".zshrc", "r-"),
+    ] {
+        assert_eq!(home.access(&policy, file), expected, "{file}");
+    }
+    assert!(home.sandboxed(&policy, "mkdir -p Library/Own/inside Library/Logs/Own/inside"));
+    assert!(!home.sandboxed(&policy, "mkdir -p Library/Logs/Other"));
+    // The log has to name what would really help.
+    policy.files.home = Access::None;
+    let context = context(&home.path);
+    let sbpl = text(&policy.profile(&context, Mode::Enforce).unwrap());
+    let blocks = |setting: &str| sbpl.matches(&format!("(deny file-read* <{setting}>")).count();
+    assert_eq!((blocks("home"), blocks("deny-by-default"), blocks("run-at-login")), (1, 1, 0));
+    assert!(
+        home.sandboxed(&policy, "touch Library/Own/new"),
+        "not part of the home folder setting"
+    );
+    policy.files.home = Access::ReadWrite;
+
+    policy.sensitive.other_app_data = true;
+    policy.sensitive.keychains = true;
+    for file in ["Library/Caches/Other/file", "Library/Keychains/file"] {
+        assert_eq!(home.access(&policy, file), "rw", "{file}");
+    }
+
+    // Closed folders give nothing away, not even whether a file exists.
+    policy.files.home = Access::None;
+    policy.files.documents = Access::ReadOnly;
+    assert!(!home.sandboxed(&policy, "stat file"));
+    assert_eq!(home.access(&policy, "Documents/file"), "r-");
+    policy.set_path(&home.path.join("Library"), Some(Access::None));
+    assert!(!home.sandboxed(&policy, "touch Library/Own/new Library/Logs/Own/new"));
+    for file in ["Library/Application Support/Own/file", "Library/Preferences/com.apple.file.plist"]
+    {
+        assert_eq!(home.access(&policy, file), "--", "{file}");
+    }
+    policy.set_path(&temporary, Some(Access::None));
+    assert!(!home.sandboxed(&policy, &format!("ls '{}'", temporary.display())));
+}
+
+#[test]
+fn blocked_system_folders_stay_blocked() {
+    let home = Home::new();
+    for deny_by_default in [false, true] {
+        let mut policy = Policy::new(app());
+        policy.set_deny_by_default(deny_by_default);
+        assert!(home.sandboxed(&policy, "ls /Library/Fonts /Applications"));
+        policy.set_path(Path::new("/Library"), Some(Access::None));
+        policy.set_path(Path::new("/Applications"), Some(Access::None));
+        assert!(!home.sandboxed(&policy, "ls /Library/Fonts"), "{deny_by_default}");
+        assert!(!home.sandboxed(&policy, "ls /Applications"), "{deny_by_default}");
+    }
+}
+
+#[test]
+fn deny_by_default_opens_services_one_switch_at_a_time() {
+    let home = Home::new();
+    let mut policy = Policy::new(AppRef { bundle_id: None, path: "/bin/sh".into() });
+    policy.set_deny_by_default(true);
+    assert!(!policy.experimental.windows, "command-line tools don't need it");
+    let context = context(&home.path);
+    let mut changed = Vec::new();
+    for setting in
+        [Setting::Windows, Setting::Gpu, Setting::Sound, Setting::Devices, Setting::SystemServices]
+    {
+        let before = policy.profile(&context, Mode::Enforce).unwrap().sbpl;
+        *policy.switch_mut(setting).unwrap() = true;
+        assert!(home.sandboxed(&policy, "true"), "{setting:?}");
+        changed.push(policy.profile(&context, Mode::Enforce).unwrap().sbpl != before);
+    }
+    assert_eq!(changed, [true; 5]);
+    // Even with every service open, other settings still block theirs.
+    assert!(home.sandboxed(&policy, "/usr/bin/pbpaste > /dev/null"));
+    policy.sensitive.clipboard = false;
+    assert!(!home.sandboxed(&policy, "/usr/bin/pbpaste > /dev/null"));
+    assert!(!home.sandboxed(&policy, "/bin/ls /Users/Shared"));
+    // Files from before this mode existed don't have it.
+    let text = policy.to_toml().unwrap();
+    let start = text.find("[experimental]").unwrap();
+    assert!(!Policy::from_toml(&text[..start]).unwrap().experimental.deny_by_default);
+    assert!(Policy::from_toml(&text.replace("deny_by_default = true\n", "")).is_err());
 }
 
 #[test]

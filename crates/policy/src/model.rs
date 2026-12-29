@@ -20,6 +20,9 @@ pub struct Policy {
     pub permissions: Permissions,
     pub sensitive: Sensitive,
     pub files: Files,
+    /// Missing in older policies, which had none of it.
+    #[serde(default)]
+    pub experimental: Experimental,
     /// Appended to the generated profile, where it can loosen the settings above. To override a
     /// generated rule it must name the same operation and a path; see `docs/findings.md`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,6 +63,26 @@ pub struct Permissions {
     /// Newer than the rest, too.
     #[serde(default)]
     pub own_sandbox: OwnSandbox,
+}
+
+/// Blocks everything that no setting allows, instead of allowing what no setting blocks. The other
+/// fields only matter then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Experimental {
+    pub deny_by_default: bool,
+    #[serde(default)]
+    pub windows: bool,
+    #[serde(default)]
+    pub gpu: bool,
+    #[serde(default)]
+    pub sound: bool,
+    /// Hardware other than the GPU.
+    #[serde(default)]
+    pub devices: bool,
+    /// Every service of macOS and of other apps, except those that other settings block.
+    #[serde(default)]
+    pub system_services: bool,
 }
 
 /// `true` means the app may use the location.
@@ -167,12 +190,19 @@ pub enum Setting {
     ChangeItself,
     ChangeInstalledApps,
     LeaveSandbox,
+    Windows,
+    Gpu,
+    Sound,
+    Devices,
+    SystemServices,
+    /// Blocked because nothing allows it, see [`Experimental`].
+    DenyByDefault,
     /// Blocked whatever the policy says.
     Always,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 26] = [
+    pub const ALL: [Setting; 32] = [
         Setting::Home,
         Setting::Documents,
         Setting::Desktop,
@@ -198,6 +228,12 @@ impl Setting {
         Setting::ChangeItself,
         Setting::ChangeInstalledApps,
         Setting::LeaveSandbox,
+        Setting::Windows,
+        Setting::Gpu,
+        Setting::Sound,
+        Setting::Devices,
+        Setting::SystemServices,
+        Setting::DenyByDefault,
         Setting::Always,
     ];
 
@@ -229,6 +265,12 @@ impl Setting {
             Setting::ChangeItself => "change-itself",
             Setting::ChangeInstalledApps => "change-installed-apps",
             Setting::LeaveSandbox => "leave-sandbox",
+            Setting::Windows => "windows",
+            Setting::Gpu => "gpu",
+            Setting::Sound => "sound",
+            Setting::Devices => "devices",
+            Setting::SystemServices => "system-services",
+            Setting::DenyByDefault => "deny-by-default",
             Setting::Always => "always",
         }
     }
@@ -347,6 +389,7 @@ impl Policy {
                 external_volumes: Access::ReadWrite,
                 custom: Vec::new(),
             },
+            experimental: Experimental::default(),
             raw_sbpl: None,
         }
     }

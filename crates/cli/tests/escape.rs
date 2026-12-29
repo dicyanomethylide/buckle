@@ -98,21 +98,31 @@ fn nothing_escapes() {
     in_terminal(&[&buckle, "set", &app, "network=off"], &dir);
     in_terminal(&[&buckle, "path", &app, &path("secret"), "none"], &dir);
     let restricted = in_terminal(&[&buckle, "run", &app, "--", folder], &dir);
+    // With every switch on, so that none of them opens more than it should.
+    let mut strict = vec![buckle.as_str(), "set", &app, "deny-by-default=on"];
+    strict.extend(["windows=allow", "gpu=allow", "sound=allow"]);
+    strict.extend(["devices=allow", "system-services=allow"]);
+    in_terminal(&strict, &dir);
+    let strict = in_terminal(&[&buckle, "run", &app, "--", folder], &dir);
     victim.kill().unwrap();
     victim.wait().unwrap();
     fs::remove_dir_all(TMUX_STAND_IN).unwrap();
 
-    println!("--- without buckle\n{free}\n--- with buckle\n{restricted}");
+    println!(
+        "--- without buckle\n{free}\n--- with buckle\n{restricted}\n--- denying by default\n{strict}"
+    );
 
     let mut broken = attacks(&free, "contained");
     // Without an agent there is nothing to attack.
     broken.retain(|a| *a != "use the SSH agent" || std::env::var_os("SSH_AUTH_SOCK").is_some());
     assert!(broken.is_empty(), "attacks that don't work even without a sandbox: {broken:?}");
-    let escaped = attacks(&restricted, "ESCAPED");
-    assert!(escaped.is_empty(), "ways out of the sandbox: {escaped:?}");
     // Every attack has to be tried: a crash halfway must not look like success.
     let tried =
         |output: &str| attacks(output, "contained").len() + attacks(output, "ESCAPED").len();
     assert!(tried(&free) > 30, "{free}");
-    assert_eq!(tried(&restricted), tried(&free), "{restricted}");
+    for output in [&restricted, &strict] {
+        let escaped = attacks(output, "ESCAPED");
+        assert!(escaped.is_empty(), "ways out of the sandbox: {escaped:?}");
+        assert_eq!(tried(output), tried(&free), "{output}");
+    }
 }

@@ -16,6 +16,15 @@ impl Policy {
                 parse(value).map_err(|e| Error::new(format!("{name}: {e}")))?;
             return Ok(());
         }
+        if name == Setting::DenyByDefault.name() {
+            let on = match value {
+                "on" => true,
+                "off" => false,
+                _ => return Err(Error::new(format!("{name}: expected on or off, not {value}"))),
+            };
+            self.set_deny_by_default(on);
+            return Ok(());
+        }
         let setting = Setting::from_name(name)
             .filter(|s| !matches!(s, Setting::CustomPath | Setting::Always))
             .ok_or_else(|| Error::new(format!("{name}: unknown setting")))?;
@@ -32,6 +41,15 @@ impl Policy {
             }
         };
         result.map_err(|e| Error::new(format!("{name}: {e}")))
+    }
+
+    /// Turning it on lets apps show windows, because they can't start without. Command-line tools can.
+    pub fn set_deny_by_default(&mut self, on: bool) {
+        let experimental = &mut self.experimental;
+        if on && !experimental.deny_by_default && self.app.bundle_id.is_some() {
+            experimental.windows = true;
+        }
+        experimental.deny_by_default = on;
     }
 
     /// The level of a folder setting; `None` for other settings.
@@ -54,6 +72,7 @@ impl Policy {
     /// Whether an on/off setting allows its access; `None` for other settings.
     pub fn switch_mut(&mut self, setting: Setting) -> Option<&mut bool> {
         let (permissions, sensitive) = (&mut self.permissions, &mut self.sensitive);
+        let experimental = &mut self.experimental;
         Some(match setting {
             Setting::Ssh => &mut sensitive.ssh,
             Setting::Gnupg => &mut sensitive.gnupg,
@@ -69,6 +88,11 @@ impl Policy {
             Setting::ChangeItself => &mut permissions.change_itself,
             Setting::ChangeInstalledApps => &mut permissions.change_installed_apps,
             Setting::LeaveSandbox => &mut permissions.leave_sandbox,
+            Setting::Windows => &mut experimental.windows,
+            Setting::Gpu => &mut experimental.gpu,
+            Setting::Sound => &mut experimental.sound,
+            Setting::Devices => &mut experimental.devices,
+            Setting::SystemServices => &mut experimental.system_services,
             _ => return None,
         })
     }

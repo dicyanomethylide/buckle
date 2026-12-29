@@ -7,6 +7,7 @@ mod paths;
 mod profile;
 mod settings;
 mod store;
+mod strict;
 
 pub use model::{
     Access, AppRef, CustomPath, Files, Network, OwnSandbox, Permissions, Policy, Sensitive, Setting,
@@ -14,6 +15,7 @@ pub use model::{
 pub use paths::resolve;
 pub use profile::{Context, DATA_FOLDERS, LEARNING_MARKER, Mode, Profile};
 pub use store::Store;
+pub use strict::{OWN_FOLDERS, switch_for};
 
 use std::fmt;
 

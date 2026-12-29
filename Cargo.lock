@@ -2213,6 +2213,7 @@ name = "gui"
 version = "0.1.0"
 dependencies = [
  "apps",
+ "block2 0.6.2",
  "denials",
  "futures",
  "gpui",

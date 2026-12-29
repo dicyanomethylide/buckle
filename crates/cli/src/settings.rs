@@ -12,6 +12,10 @@ Settings:
   ssh, gnupg, keychains, browser-profiles, other-app-data  allow | block
   clipboard, identify-mac                                  allow | block
 
+Experimental:
+  deny-by-default                                          on | off
+  windows, gpu, sound, devices, system-services            allow | block
+
 `home` leaves out ~/Library. `other-app-data` covers what apps keep there, and their settings. The app's own
 are recognised by name and stay allowed. If one is missed, allow it with `buckle path`.
 `control-other-apps` is automation, and stopping other apps.
@@ -29,6 +33,10 @@ Camera, microphone, screen recording and similar permissions are in System Setti
            rules through them.
   keep     change nothing. Only works if the app doesn't actually use its own sandbox.
 
+`deny-by-default` blocks everything that no setting allows. The settings below it only matter then. Apps
+need `windows`. `system-services` opens every background service of macOS and other apps, except
+those that another setting blocks.
+
 Example: buckle set 'My App' documents=none network=this-mac";
 
 pub const TRY_HELP: &str = "\
@@ -37,4 +45,5 @@ Examples:
   buckle try --network off curl https://example.com
   buckle try --read-only-all --network off zsh
   buckle try --read-only-all --allow . make
-  buckle try --set home=none --allow . zsh";
+  buckle try --set home=none --allow . zsh
+  buckle try --deny-by-default --set home=none --allow . make";

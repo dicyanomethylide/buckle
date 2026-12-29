@@ -27,6 +27,9 @@ pub fn summary(app: &str, policy: &Policy, denials: &[Denial]) -> String {
             None if group.setting == Setting::Always => {
                 writeln!(out, "  buckle always blocks this.\n").unwrap();
             }
+            None if group.setting == Setting::DenyByDefault => {
+                writeln!(out, "  Allowed now, or no setting for it.\n").unwrap();
+            }
             None => writeln!(out, "  The current policy already allows this.\n").unwrap(),
         }
     }

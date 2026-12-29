@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use apps::{App, OffSwitch, Verdict};
-use policy::{Context, DATA_FOLDERS, Mode, OwnSandbox, Policy, Profile, Store};
+use policy::{Context, DATA_FOLDERS, Mode, OWN_FOLDERS, OwnSandbox, Policy, Profile, Store};
 
 /// Everything needed to start an app under its policy.
 pub struct Launch {
@@ -83,7 +83,7 @@ impl Launch {
 fn own_data(app: &App, home: &Path) -> Result<Vec<PathBuf>, String> {
     let own = app.own_data();
     let mut found = Vec::new();
-    for folder in DATA_FOLDERS {
+    for folder in DATA_FOLDERS.iter().chain(&OWN_FOLDERS) {
         let folder = policy::resolve(&home.join(folder)).map_err(|e| e.to_string())?;
         found.extend(own.in_folder(&folder));
     }

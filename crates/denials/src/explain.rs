@@ -42,6 +42,7 @@ impl fmt::Display for Denial {
             "user-preference-read" => "read the settings of",
             "user-preference-write" => "change the settings of",
             "mach-lookup" => "use the service",
+            op if op.starts_with("iokit-open") => "open the hardware",
             "iokit-get-properties" => "read the hardware detail",
             "syscall-unix" => "ask for the hardware UUID, system call",
             "signal" => "stop or signal another process",
@@ -89,6 +90,7 @@ pub fn suggestion(denial: &Denial, policy: &Policy) -> Option<Change> {
     let mut policy = policy.clone();
     let value = match setting {
         Setting::Always => return None,
+        Setting::DenyByDefault => return blocked_by_default(denial, &policy, level),
         Setting::CustomPath => return custom_path(denial, &policy, level),
         Setting::OtherAppData => {
             if let Some(folder) = settings_file(denial).or_else(|| data_folder(&denial.target)) {
@@ -107,6 +109,40 @@ pub fn suggestion(denial: &Denial, policy: &Policy) -> Option<Change> {
         },
     };
     value.map(|value| Change::Set(setting, value))
+}
+
+/// Files are allowed one by one, because the folder around them could hold anything. In the user's
+/// Library, it is the folder of one app.
+fn blocked_by_default(denial: &Denial, policy: &Policy, level: Access) -> Option<Change> {
+    if !policy.experimental.deny_by_default {
+        return None;
+    }
+    if denial.is_file() {
+        let target = library_folder(&denial.target);
+        let target = target.unwrap_or_else(|| PathBuf::from(&denial.target));
+        let mut rules = policy.files.custom.iter();
+        let allowed = rules.any(|rule| target.starts_with(&rule.path) && rule.access >= level);
+        // `/` would be the whole disk.
+        let usable = target.parent().is_some() && !denial.target.contains(char::is_control);
+        return (usable && !allowed).then_some(Change::Path(target, level));
+    }
+    let setting = policy::switch_for(&denial.operation, &denial.target)?;
+    let on = *policy.clone().switch_mut(setting)?;
+    (!on).then_some(Change::Set(setting, "allow"))
+}
+
+/// The folder in `~/Library`, or in its folders for logs and settings, that `target` is inside.
+fn library_folder(target: &str) -> Option<PathBuf> {
+    let mut parts = Path::new(target).components();
+    let start: PathBuf = parts.by_ref().take(4).collect();
+    if !start.starts_with("/Users") || !start.ends_with("Library") {
+        return None;
+    }
+    let mut folder = start.join(parts.next()?);
+    if folder.ends_with("Logs") || folder.ends_with("Preferences") {
+        folder.push(parts.next()?);
+    }
+    Some(folder)
 }
 
 /// The file with the settings of one app, whether the app opened it or asked macOS for its contents.
@@ -230,6 +266,40 @@ mod tests {
     }
 
     #[test]
+    fn what_is_blocked_by_default_has_a_switch() {
+        let mut policy = Policy::new(AppRef { bundle_id: None, path: "/x/app".into() });
+        let suggest = |operation: &str, target: &str, policy: &Policy| {
+            let mut entry = denial(Setting::DenyByDefault, operation);
+            entry.target = target.into();
+            suggestion(&entry, policy)
+        };
+        let service = "com.apple.windowserver.active";
+        assert_eq!(suggest("mach-lookup", service, &policy), None, "the mode is off");
+        policy.set_deny_by_default(true);
+        for (operation, target, setting) in [
+            ("mach-lookup", service, Setting::Windows),
+            ("mach-lookup", "com.apple.hiservices-xpcservice (xpc)", Setting::Windows),
+            ("mach-lookup", "com.apple.MenuBarAgent.systemservices", Setting::Windows),
+            ("mach-lookup", "com.apple.MTLCompilerService (xpc)", Setting::Gpu),
+            ("mach-lookup", "com.apple.audio.audiohald", Setting::Sound),
+            ("mach-lookup", "com.apple.midiserver", Setting::Sound),
+            ("mach-lookup", "com.example.other", Setting::SystemServices),
+            ("iokit-open-user-client", "AGXDeviceUserClient", Setting::Gpu),
+            ("iokit-open-service", "IOUSBHostDevice", Setting::Devices),
+        ] {
+            let change = Change::Set(setting, "allow");
+            assert_eq!(suggest(operation, target, &policy), Some(change), "{target}");
+        }
+        let folder = Change::Path("/Users/x/Library/Logs/App".into(), Access::ReadOnly);
+        let file = "/Users/x/Library/Logs/App/today/log";
+        assert_eq!(suggest("file-read-data", file, &policy), Some(folder));
+        let file = Change::Path("/Library/Logs/App/log".into(), Access::ReadOnly);
+        assert_eq!(suggest("file-read-data", "/Library/Logs/App/log", &policy), Some(file));
+        assert_eq!(suggest("nvram-set", "x", &policy), None);
+        assert_eq!(suggest("file-read-data", "/", &policy), None, "never the whole disk");
+    }
+
+    #[test]
     fn suggestions_never_tighten_and_stop_once_applied() {
         let app = AppRef { bundle_id: None, path: "/x/app".into() };
         for setting in Setting::ALL {
@@ -245,6 +315,7 @@ mod tests {
                     *allowed = false;
                 }
                 policy.permissions.network = Network::Off;
+                policy.set_deny_by_default(true);
                 policy.set_path(Path::new("/x"), Some(Access::None));
                 let suggested = suggestion(&denial(setting, operation), &policy);
                 assert_eq!(suggested.is_none(), setting == Setting::Always, "{setting:?}");

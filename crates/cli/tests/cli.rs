@@ -506,6 +506,19 @@ fn trying_a_command_saves_nothing() {
 }
 
 #[test]
+fn try_can_deny_by_default() {
+    let f = Fixture::new();
+    // Not in the temporary folder, which stays open.
+    let elsewhere = "/Users/Shared";
+    f.ok(&["try", "ls", elsewhere]);
+    let strict = ["try", "--deny-by-default"];
+    f.fails(&[&strict[..], &["ls", elsewhere]].concat(), "Permission denied");
+    f.ok(&[&strict[..], &["--read-only", elsewhere, "ls", elsewhere]].concat());
+    f.ok(&[&strict[..], &["sh", "-c", "date | cat > /dev/null"]].concat());
+    f.fails(&["set", "/bin/sh", "deny-by-default=allow"], "expected on or off");
+}
+
+#[test]
 fn try_can_make_everything_read_only() {
     let f = Fixture::new();
     let (inside, outside) = (f.path("secret/new"), f.path("new"));

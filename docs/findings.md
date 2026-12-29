@@ -143,6 +143,26 @@ Checked on 26C91 with `sandbox-exec`, a small AppKit program and Apple's own too
   leaves them readable. macOS allows access if either
   one does, so allowing a single file is enough. The log names the domain (`user-preference-read com.example.app`).
 
+## Deny by default
+
+Checked on 26C91 with command-line tools and small test programs for windows, file dialogs, Metal and
+sound. The logs of three real apps were used to extend it.
+
+- `(deny default (with message …) (with errno EACCES))` works, so whatever nothing allows is logged under buckle's own
+  tag. `(allow default (with report) …)` does the same for learning mode.
+- zsh, git, clang, Python, node and curl run with about ten allow rules. HTTPS also needs `configd` and `trustd`.
+- An AppKit window needs about 20 services and the driver class `IOSurfaceRootUserClient`. Metal adds
+  `AGXDeviceUserClient` and `MTLCompilerService`; sound needs `com.apple.audio*`.
+- `(allow file-read-metadata)` without a filter would reopen file details in folders blocked with `file-read*`, because
+  the exact operation wins. So it is only allowed for the folders on the way to an allowed one.
+- An app's menus only show up if it can reach `com.apple.MenuBarAgent.systemservices`. Compared by eye with a small
+  app: no menus without the service, menus with it.
+- File dialogs come from the service `com.apple.appkit.xpc.openAndSavePanelService`. Without `com.apple.iconservices`,
+  macOS files a fault report for the app at startup.
+- Many apps keep data directly in `~/Library` or in `~/Library/Logs`. One crashed at startup when it couldn't.
+- `(deny … (with no-report))` blocks without a log entry.
+- `iokit-user-client-type` takes a number. To match a driver by name, use `iokit-registry-entry-class`.
+
 ## Still open
 
 - Whether Spotlight reveals names or contents of blocked files.
